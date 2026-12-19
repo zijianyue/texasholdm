@@ -291,10 +291,6 @@ export function createRoomSyncController(set: SetFn, get: GetFn): RoomSyncContro
       roomError: null,
       hasReceivedRoomSnapshot: true,
       walletStatus,
-      ...(newWalletScope ? { sandboxWalletReadback: null } : {}),
-      ...(roomState._privateState.sandboxWalletReadback
-        ? { sandboxWalletReadback: roomState._privateState.sandboxWalletReadback }
-        : {}),
       ...(newWalletScope || walletStatus === 'ready' ? { walletLoadError: null, isWalletLoading: false } : {}),
       isMatchTransitioning,
     });

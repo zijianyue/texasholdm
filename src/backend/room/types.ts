@@ -64,7 +64,7 @@ export type BlackjackPlayerInput = (
   | { action: "tip_player"; tableId?: string; toPlayerId: string; seatIndex?: number; amount: number }
   | { action: "buy_coins"; usdAmount: number }
   | { action: "ready_next"; tableId?: string }
-  | { action: "load_wallet"; verifyStored?: boolean }
+  | { action: "load_wallet" }
   | {
       action: "sync_profile";
       name?: string;

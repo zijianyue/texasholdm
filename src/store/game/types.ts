@@ -313,7 +313,6 @@ export interface GameStore {
   walletStatus: 'pending' | 'in_use' | 'ready';
   isWalletLoading: boolean;
   walletLoadError: string | null;
-  sandboxWalletReadback: { processStartedAt: number; matchMarker: string; revision: number; coins: number } | null;
   isMatchTransitioning: boolean;
   isActionPending: boolean;
   personalArchive: PersonalArchiveData;

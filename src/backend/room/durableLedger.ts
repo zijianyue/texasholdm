@@ -8,7 +8,6 @@ import {
   type GameDataSchema,
   type GameDataWriteRequest,
   type GameServer,
-  type JsonValue,
   type TickContext,
   type TickResult,
 } from "@randseed/server-sdk";
@@ -34,7 +33,6 @@ import { buildCachedRoomPlayerViews, syncPlayerRegularBalanceAcrossTables, walle
 const STANDINGS = "playerStandings";
 const COMMITS = "walletCommits";
 const MAX_WALLETS_IN_BATCH = 24; // The 25th mutation records the atomic wallet commit in Game Data.
-const processStartedAt = Math.round(performance.timeOrigin);
 
 const standingsSchema: GameDataSchema = {
   version: 3,
@@ -388,8 +386,7 @@ export function createHostedRoomServer(
     if (idle) state.viewRev = (state.viewRev ?? 0) + 1;
     const ledger = checkpoint(state);
     const roster = players ?? previous.players;
-    type Readback = { processStartedAt: number; matchMarker: string; revision: number; coins: number };
-    type Load = { account?: WalletAccount; code?: string; readback?: Readback };
+    type Load = { account?: WalletAccount; code?: string };
     const reads = new Map<string, Promise<Load>>();
     let readyToRead: Promise<void> | undefined;
 
@@ -419,21 +416,6 @@ export function createHostedRoomServer(
       if (!isPlayer(playerId) || !roster.includes(playerId)) return { code: "PLAYER_NOT_IN_ROOM" };
       const guard = validateGuardedActionPrecondition(previous, playerId, data);
       if (guard.ok === false) return { code: guard.code };
-      if (data.action === "load_wallet" && data.verifyStored === true) {
-        try {
-          await registerSchemas();
-          const record = await readWallet(playerId);
-          if (!record.standing) return { code: "WALLET_RECORD_MISSING" };
-          return { readback: {
-            processStartedAt,
-            matchMarker: digest(state.matchId).slice(0, 12),
-            revision: record.revision,
-            coins: record.standing.walletCoins,
-          } };
-        } catch (error) {
-          return { code: walletCode(error) };
-        }
-      }
       if (!walletBlockReason(state, playerId)) return {};
       let read = reads.get(playerId);
       if (!read) {
@@ -445,30 +427,13 @@ export function createHostedRoomServer(
 
     const loads = await Promise.all(requests.map(resolve));
     const actionResults = [...(result.actionResults ?? [])];
-    const readbacks = new Map<string, Readback>();
     for (const [index, { playerId, actionId }] of requests.entries()) {
-      const { account, code, readback } = loads[index];
+      const { account, code } = loads[index];
       if (account) applyAccount(state, playerId, account);
-      if (readback) readbacks.set(playerId, readback);
       actionResults.push(recordRoomActionOutcome(state, playerId, actionId,
         code ? { status: "rejected", code } : { status: "applied" }));
     }
-    const next = projectTransition({ ...result, state, actionResults }, players);
-    if (!readbacks.size) return next;
-
-    // Sandbox validation reads the current record without writing the wallet or checkpointing diagnostics.
-    const playerViews = { ...next.playerViews };
-    for (const [playerId, readback] of readbacks) {
-      const view = playerViews[playerId];
-      if (!view || typeof view !== "object" || Array.isArray(view)) continue;
-      const self = view.self as { privateState?: Record<string, JsonValue> } | undefined;
-      if (!self?.privateState) continue;
-      playerViews[playerId] = {
-        ...view,
-        self: { ...self, privateState: { ...self.privateState, sandboxWalletReadback: readback } },
-      };
-    }
-    return { ...next, playerViews };
+    return projectTransition({ ...result, state, actionResults }, players);
   }
 
   return {
