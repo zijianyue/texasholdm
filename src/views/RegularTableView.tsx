@@ -8,7 +8,7 @@ import { LogOut, Volume2, VolumeX, Menu, BookOpen, Users, Landmark, Loader2, Tre
 import { AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
 import { soundManager } from '@/lib/sounds';
-import { setRandseedMuted } from '@/lib/randseedRuntime';
+import { isRandseedPlatformHosted, setRandseedMuted } from '@/lib/randseedRuntime';
 import { isSeatWaitingForNextRound } from '@/lib/turnCapabilities';
 import { useTableLifecycle } from '@/hooks/useTableLifecycle';
 import { HoldemTableFelt } from '@/components/blackjack/HoldemTableFelt';
@@ -112,11 +112,9 @@ export function RegularTableView({
       if (isPrivateSession) {
         setBuyInModalState({ mode: 'topup' });
       } else {
-        const now = new Date();
-        const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-          now.getDate()
-        ).padStart(2, '0')}`;
-        const canClaimDaily = lastDailyClaimDay !== todayKey;
+        const hosted = isRandseedPlatformHosted();
+        const todayKey = new Date().toISOString().slice(0, 10);
+        const canClaimDaily = !hosted && lastDailyClaimDay !== todayKey;
         if (canClaimDaily) {
           setConfirmAction({
             title: 'Daily Free +1,000 Coins',
@@ -129,8 +127,9 @@ export function RegularTableView({
         } else {
           setConfirmAction({
             title: 'Insufficient Coins',
-            message:
-              "Your balance is 0 and today's free 1,000 Coins have already been claimed. Come back tomorrow for your next daily bonus!",
+            message: hosted
+              ? 'You need Coins in your wallet to start a hand.'
+              : "Your balance is 0 and today's free 1,000 Coins have already been claimed.",
             confirmText: 'OK',
             onConfirm: () => {},
           });

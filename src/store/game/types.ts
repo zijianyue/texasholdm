@@ -163,6 +163,7 @@ export interface SeatResult {
   action: string;
   score?: number;
   handRankLabel?: string;
+  cardsRevealed?: boolean;
 }
 
 export interface Table {
@@ -350,7 +351,6 @@ export interface GameStore {
     seatIndex: number,
     amount: number
   ) => Promise<ActionOutcome>;
-  buyGameCoins: (usdAmount: number) => Promise<ActionOutcome>;
   placeBet: (tableId: string, seatIndex: number, amount: number, sideBets?: SideBets) => Promise<ActionOutcome>;
   placeBets: (tableId: string, seatIndices: number[], amount: number, sideBets?: SideBets) => Promise<ActionOutcome>;
   closeTable: (tableId: string) => Promise<void>;

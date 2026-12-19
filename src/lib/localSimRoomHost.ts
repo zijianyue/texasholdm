@@ -392,7 +392,7 @@ class LocalSimRoomHost {
         {
           tick: this.tick,
           elapsedSeconds: this.getElapsedSeconds(),
-          inputs: [{ playerId: SIM_PLAYER_ID, data: payload as Parameters<typeof royalBlackjackGameServer.tick>[0]["inputs"][number]["data"], actionId }],
+          inputs: [{ playerId: SIM_PLAYER_ID, data: payload as Parameters<typeof royalBlackjackGameServer.tick>[0]["inputs"][number]["data"], actionId, timestamp: Date.now() }],
         },
         this.state,
         roster
@@ -430,7 +430,7 @@ class LocalSimRoomHost {
       }
 
       const matched = (this.state.recentClientActionOutcomes?.[SIM_PLAYER_ID] || []).find(
-        (o) => o.reqId === clientReqId
+        (o) => o.reqId === actionId
       );
       if (matched) {
         return matched.status === "applied"
@@ -442,7 +442,7 @@ class LocalSimRoomHost {
             };
       }
 
-      return { ok: true };
+      return { ok: false, code: "ACTION_UNRESOLVED" };
     });
   }
 

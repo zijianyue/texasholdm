@@ -10,7 +10,7 @@ import {
 import { AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
 import { soundManager } from '@/lib/sounds';
-import { setRandseedMuted } from '@/lib/randseedRuntime';
+import { isRandseedPlatformHosted, setRandseedMuted } from '@/lib/randseedRuntime';
 import { useTableLifecycle } from '@/hooks/useTableLifecycle';
 import { HoldemTableFelt } from '@/components/blackjack/HoldemTableFelt';
 import { TableBottomDock } from '@/components/blackjack/TableBottomDock';
@@ -210,11 +210,8 @@ export function TournamentTableView({
     const ticketPriceCoins = trn?.ticketPrice || 100;
     const lockedAllowance = trn?.startingChips || 5000;
     const canAffordTicket = (currentUser.balance || 0) >= ticketPriceCoins;
-    const now = new Date();
-    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-      now.getDate()
-    ).padStart(2, '0')}`;
-    const canClaimDaily = lastDailyClaimDay !== todayKey;
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const canClaimDaily = !isRandseedPlatformHosted() && lastDailyClaimDay !== todayKey;
 
     setConfirmAction({
       title: 'Purchase Tournament Ticket',
@@ -239,7 +236,7 @@ export function TournamentTableView({
             <div className="bg-rose-500/15 border border-rose-500/40 p-3 rounded-xl text-xs text-rose-200">
               {canClaimDaily
                 ? `Wallet balance (${currentUser.balance.toLocaleString()}) is below the ticket price. Click below to claim today's free +1,000 Daily Coins first.`
-                : `Wallet balance (${currentUser.balance.toLocaleString()}) is below the ticket price and today's free 1,000 Daily Coins have already been claimed.`}
+                : `Wallet balance (${currentUser.balance.toLocaleString()}) is below the ticket price.`}
             </div>
           )}
           <div className="bg-[#d8b36a]/10 border border-[#d8b36a]/30 p-3 rounded-xl text-xs text-[#f0d89e] space-y-1">

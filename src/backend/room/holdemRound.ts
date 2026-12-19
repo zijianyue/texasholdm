@@ -147,7 +147,9 @@ export function dealInitialCards(
   }
 
   const eligibleSeatIndices = target.seats
-    .filter((s) => s.playerId !== null && (target.balances[s.playerId] || 0) > 0)
+    .filter((s) => s.playerId !== null &&
+      !rootState.walletLedger?.joinedPlayers?.includes(s.playerId) &&
+      (target.balances[s.playerId] || 0) > 0)
     .map((s) => s.seatIndex);
 
   if (eligibleSeatIndices.length < 2) {

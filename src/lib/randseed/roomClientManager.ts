@@ -17,7 +17,7 @@ import {
 } from "./env";
 import { formatRoomErrorMessage } from "./errorFormat";
 import { getRuntimeClientInstance } from "./runtimeClient";
-import { extractRecentActionOutcomesFromStateObj } from "./actionReceipts";
+import { readPrivateActionOutcomes } from "./actionReceipts";
 import {
   markAgentPlayerViewUnavailable,
   processSnapshotAgentPlayerView,
@@ -28,6 +28,7 @@ import {
   isSnapshotGameOver,
 } from "./roomClientActions";
 import { attachFreshActionGuardFromSnapshot } from "./staleTickGuard";
+import { createRoomActionReconciler } from "./roomActionReconciliation";
 import { ensureWebSocketUrlCompat } from "./wsCompat";
 
 export {
@@ -65,6 +66,7 @@ let matchInFlightPromise: Promise<{
   players?: RoomPlayer[];
 } | null> | null = null;
 let confirmedActionChain: Promise<unknown> = Promise.resolve();
+const actionReconciler = createRoomActionReconciler();
 
 async function loadLocalSimRoomHost() {
   const mod = await import("../localSimRoomHost");
@@ -137,9 +139,9 @@ function getSnapshotKey(snapshot: RoomSnapshot, players?: RoomPlayer[]): string 
       ? (snapshot.state as Record<string, unknown>)
       : null;
   const viewRev = typeof stateRec?.viewRev === "number" ? stateRec.viewRev : 0;
-  const outcomesLen = extractRecentActionOutcomesFromStateObj(stateRec).length;
   const allocPlayerId =
     cachedRoomAllocation?.playerId ?? roomClientInstance?.allocation?.playerId ?? "";
+  const outcomesLen = readPrivateActionOutcomes(stateRec, allocPlayerId).length;
   return `${snapshot.scope.gameId}:${snapshot.matchId}:${snapshot.matchSeq}:${snapshot.tick}:${viewRev}:${outcomesLen}:${allocPlayerId}:${rosterSig}:${broadcastLen}`;
 }
 
@@ -344,6 +346,7 @@ export async function matchRandseedRoom(
               if (roomClientInstance?.allocation) {
                 cachedRoomAllocation = roomClientInstance.allocation;
               }
+              if (cachedRoomAllocation) actionReconciler.observe(cachedRoomAllocation, snapshot);
               processSnapshotAgentPlayerView(snapshot, cachedRoomAllocation);
               const players = readSafeRoomPlayers(roomClientInstance, snapshot);
               const nextState = extractSnapshotState(snapshot);
@@ -387,6 +390,7 @@ export async function matchRandseedRoom(
 
       latestRawSnapshot = snapshot;
       cachedRoomAllocation = roomClientInstance.allocation;
+      if (cachedRoomAllocation) actionReconciler.observe(cachedRoomAllocation, snapshot);
       processSnapshotAgentPlayerView(snapshot, cachedRoomAllocation);
       notifyRoomStatusChange("connected", null);
       const players = readSafeRoomPlayers(roomClientInstance, snapshot);
@@ -428,6 +432,7 @@ export async function matchRandseedRoom(
 }
 
 const actionCtx = {
+  actionReconciler,
   getRoomClient: () => roomClientInstance,
   getLatestSnapshot: () => roomClientInstance?.snapshot ?? latestRawSnapshot,
   getLocalSimHost: () => activeLocalSimHost,

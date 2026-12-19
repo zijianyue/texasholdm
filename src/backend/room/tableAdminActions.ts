@@ -7,10 +7,6 @@ import {
   shuffleShoeWithVrfRng,
 } from "./deckAndVrf";
 import {
-  computePlayerTotalAccountCoinsInRoom,
-  persistRoomWalletsToDurableStore,
-} from "./durableLedger";
-import {
   settleAndClosePrivateRegularTable,
   syncPlayerRegularBalanceAcrossTables,
 } from "./walletAndPrivate";
@@ -24,7 +20,6 @@ import {
   isSubTable,
   resolveTableTarget,
   sanitizeAvatarForState,
-  sanitizeDailyClaimDay,
   type BlackjackHostCommand,
   type BlackjackPlayerInput,
   type InputApplyOutcome,
@@ -50,32 +45,6 @@ export function applyRoomLevelAction(
     }
     const cleanAvatar = sanitizeAvatarForState(data.avatar);
     if (cleanAvatar) state.playerAvatars![playerId] = cleanAvatar;
-    let restoredAnyDurable = false;
-    if (
-      !state.durableWalletLoadedByPlayer![playerId] &&
-      typeof data.restoredWalletCoins === "number" &&
-      Number.isFinite(data.restoredWalletCoins) &&
-      data.restoredWalletCoins >= 0
-    ) {
-      const currentTotal = computePlayerTotalAccountCoinsInRoom(state, playerId);
-      const currentLiquid = state.walletCoins[playerId] ?? DEFAULT_GAME_COINS;
-      if (currentTotal === currentLiquid && currentLiquid === DEFAULT_GAME_COINS) {
-        const restored = Math.min(100_000_000, Math.max(0, Math.round(data.restoredWalletCoins)));
-        syncPlayerRegularBalanceAcrossTables(state, playerId, restored);
-        state.durableWalletLoadedByPlayer![playerId] = true;
-        restoredAnyDurable = true;
-      }
-    }
-    const restoredClaimDay = sanitizeDailyClaimDay(data.restoredDailyClaimDay);
-    if (restoredClaimDay) {
-      if (!state.lastDailyClaimDayByPlayer) state.lastDailyClaimDayByPlayer = {};
-      const existingClaimDay = sanitizeDailyClaimDay(state.lastDailyClaimDayByPlayer[playerId]);
-      if (!existingClaimDay || restoredClaimDay > existingClaimDay) {
-        state.lastDailyClaimDayByPlayer[playerId] = restoredClaimDay;
-        restoredAnyDurable = true;
-      }
-    }
-    if (restoredAnyDurable) persistRoomWalletsToDurableStore(state, [playerId]);
     for (const ct of Object.values(state.customTables!)) {
       if (ct.houseId === playerId) {
         if (state.playerNames![playerId]) ct.houseName = state.playerNames![playerId];
@@ -86,20 +55,7 @@ export function applyRoomLevelAction(
   }
 
   if (data.action === "buy_coins") {
-    const rawUsd = Number(data.usdAmount);
-    if (!Number.isFinite(rawUsd) || rawUsd <= 0 || rawUsd > 1000) {
-      return { status: "rejected", code: "INVALID_AMOUNT" };
-    }
-    const coinsToAdd = Math.round(rawUsd * 10000);
-    if (coinsToAdd <= 0 || coinsToAdd > 10_000_000) {
-      return { status: "rejected", code: "INVALID_AMOUNT" };
-    }
-    const currentWallet = state.walletCoins[playerId] ?? state.balances[playerId] ?? 0;
-    syncPlayerRegularBalanceAcrossTables(state, playerId, Math.min(100_000_000, currentWallet + coinsToAdd));
-    state.totalTokensIssued = (state.totalTokensIssued || 0) + coinsToAdd;
-    persistRoomWalletsToDurableStore(state, [playerId]);
-    broadcasts.push({ type: "player:coins_refilled", playerId, amount: coinsToAdd });
-    return { status: "applied" };
+    return { status: "rejected", code: "PURCHASE_UNAVAILABLE" };
   }
 
   if (data.action === "create_table") {
@@ -242,7 +198,6 @@ export function applyRoomLevelAction(
     if (!state.unlockedTablesByPlayer![playerId].includes(newTableId)) {
       state.unlockedTablesByPlayer![playerId].push(newTableId);
     }
-    if (isPrivateBankroll) persistRoomWalletsToDurableStore(state, [playerId]);
     broadcasts.push({ type: "table:created", tableId: newTableId, houseId: playerId });
     return { status: "applied" };
   }
@@ -272,6 +227,11 @@ export function applyRoomLevelAction(
         return { status: "rejected", code: "INVALID_TABLE_CODE" };
       }
       const prevCode = typeof ct.tableCode === "string" ? ct.tableCode.trim() : "";
+      if (state.walletLedger && ct.mode === "regular" && Boolean(rawCode) !== Boolean(prevCode) &&
+          (ct.seats.some((seat) => seat.playerId) || (ct.stakedFromWallet ?? 0) > 0 ||
+           Object.values(ct.buyInsByPlayer ?? {}).some((amount) => amount > 0))) {
+        return { status: "rejected", code: "WALLET_SETTLEMENT_REQUIRED" };
+      }
       if (/^\d{4}$/.test(rawCode)) {
         ct.tableCode = rawCode;
         ct.hasTableCode = true;
@@ -326,7 +286,6 @@ export function applyRoomLevelAction(
         }
         ct.status = "waiting";
       }
-      persistRoomWalletsToDurableStore(state, [playerId]);
       return { status: "applied" };
     }
     const walletDeducted = Math.min(availWallet, amt);
@@ -361,7 +320,6 @@ export function applyRoomLevelAction(
       ct.initialLiquidity = Math.max(0, ct.initialLiquidity - amt);
       syncPlayerRegularBalanceAcrossTables(state, playerId, (state.walletCoins[playerId] || 0) + amt);
       if (ct.liquidity <= 0) ct.status = "paused";
-      persistRoomWalletsToDurableStore(state, [playerId]);
       return { status: "applied" };
     }
     const unbackedBase = Math.max(0, ct.initialLiquidity - (ct.stakedFromWallet || 0));
@@ -397,10 +355,14 @@ export function applyRoomLevelAction(
     const ct = state.customTables![data.tableId];
     if (!ct || ct.status === "closed") return { status: "rejected", code: "TABLE_NOT_FOUND" };
     if (ct.houseId !== playerId) return { status: "rejected", code: "UNAUTHORIZED" };
+    if (state.walletLedger && ct.mode === "tournament" && ct.prizePoolCoins > 0 &&
+        (ct.roundsPlayed > 0 || ct.phase === "playing" || ct.phase === "dealer_turn")) {
+      return { status: "rejected", code: "TOURNAMENT_LOCKED" };
+    }
     if (ct.phase === "playing" || ct.phase === "dealer_turn") {
       ct.status = "closing";
     } else if (isPrivateBankrollRegularTable(ct)) {
-      settleAndClosePrivateRegularTable(state, ct, broadcasts, "table_closed");
+      settleAndClosePrivateRegularTable(state, ct, "table_closed");
     } else {
       if (ct.mode === "tournament" && ct.roundsPlayed === 0) {
         for (const [uid] of Object.entries(ct.balances)) {

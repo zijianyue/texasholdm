@@ -1,408 +1,491 @@
-import { PlatformDataError } from "../serverSdk/core";
+import { createHash } from "node:crypto";
 import {
-  PLAYER_STANDINGS_COLLECTION,
-  ROYAL_BLACKJACK_GAME_DATA_SCHEMA,
-  doesGameDataSupportDailyClaimField,
-  ensureBlackjackGameDataSchema,
-  isGameDataDisabled,
-  randseedPlatformClient,
-  syncPlatformPlayerProfilesIntoState,
-  type BlackjackDurablePlayerStanding,
-} from "./platformSync";
+  PlatformClient,
+  PlatformDataError,
+  SdkProtocolError,
+  type GameDataPutMutation,
+  type GameDataRecord,
+  type GameDataSchema,
+  type GameDataWriteRequest,
+  type GameServer,
+  type TickContext,
+  type TickResult,
+} from "@randseed/server-sdk";
+import { royalBlackjackGameServer } from "./roomServer";
 import {
   DEFAULT_GAME_COINS,
+  computeRoomJoinable,
+  deterministicTimestampMs,
   isPrivateBankrollRegularTable,
+  resolveTableTarget,
   sanitizeDailyClaimDay,
-  type ArchivedRoundPayload,
-  type RoomRoundSummary,
+  type BlackjackHostCommand,
+  type BlackjackPlayerInput,
   type RoyalBlackjackRoomState,
+  type TableExecutionTarget,
+  type WalletAccount,
+  type WalletStanding,
 } from "./types";
+import { buildCachedRoomPlayerViews, syncPlayerRegularBalanceAcrossTables } from "./walletAndPrivate";
 
-export {
-  PLAYER_STANDINGS_COLLECTION,
-  ROYAL_BLACKJACK_GAME_DATA_SCHEMA,
-  ensureBlackjackGameDataSchema,
-  randseedPlatformClient,
-  syncPlatformPlayerProfilesIntoState,
-  type BlackjackDurablePlayerStanding,
+const STANDINGS = "playerStandings";
+const COMMITS = "walletCommits";
+const MAX_WALLETS_IN_BATCH = 24; // The 25th mutation records the atomic wallet commit in Game Data.
+
+const standingsSchema: GameDataSchema = {
+  version: 3,
+  fields: {
+    season: "number",
+    netProfit: "number",
+    handsPlayed: "number",
+    handsWon: "number",
+    blackjacks: "number",
+    walletCoins: "number",
+    lastDailyClaimDay: "string",
+    updatedAtMs: "number",
+    reservedByMatch: "string",
+  },
+  indexes: ["netProfit", "handsWon", "updatedAtMs"],
+  compoundIndexes: [["season", "netProfit"]],
 };
 
-interface DurableAccountSnapshot {
-  walletCoins: number;
-  liquidWalletCoins: number;
-  activeMatchId?: string;
-  netProfit: number;
-  handsPlayed: number;
-  handsWon: number;
-  blackjacks: number;
-  lastDailyClaimDay?: string;
-  revision: number;
-  updatedAtMs: number;
+const commitsSchema: GameDataSchema = {
+  version: 1,
+  fields: { operationId: "string" },
+};
+
+type Data = Pick<PlatformClient["data"], "registerSchema" | "get" | "mutate">;
+type Step = TickContext<BlackjackPlayerInput, BlackjackHostCommand>;
+type State = RoyalBlackjackRoomState;
+type Transition = { state: State; playerViews?: Record<string, unknown> };
+type WalletMutation = GameDataPutMutation<WalletStanding>;
+type Commit = { operationId: string };
+type CommitRecord = GameDataRecord<Commit> | null;
+
+class WalletFailure extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
 }
 
-const inMemoryPlayerAccountLedger = new Map<string, DurableAccountSnapshot>();
-let persistedPrimaryRoundHistory: RoomRoundSummary[] = [];
-let persistedRecentSettledRounds: ArchivedRoundPayload[] = [];
-
-export function getPersistedPrimaryRoundHistory(): RoomRoundSummary[] {
-  return persistedPrimaryRoundHistory;
+function isPlayer(id: string): boolean {
+  return Boolean(id && id !== "system" && !id.startsWith("bot_"));
 }
 
-export function getPersistedRecentSettledRounds(): ArchivedRoundPayload[] {
-  return persistedRecentSettledRounds;
+function digest(value: unknown): string {
+  const json = JSON.stringify(value, (_key, item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const fields = item as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map((key) => [key, fields[key]]));
+  });
+  return createHash("sha256").update(json).digest("hex");
 }
 
-export function computePlayerTotalAccountCoinsInRoom(
-  state: RoyalBlackjackRoomState,
-  playerId: string
-): number {
-  const liquid =
-    typeof state.walletCoins?.[playerId] === "number"
-      ? state.walletCoins[playerId]
-      : typeof state.balances?.[playerId] === "number"
-      ? state.balances[playerId]
-      : DEFAULT_GAME_COINS;
-
-  let locked = 0;
-  if (state.mode === "regular" && state.phase === "betting" && Array.isArray(state.seats)) {
-    for (const s of state.seats) {
-      if (s && s.playerId === playerId && s.hand) {
-        locked +=
-          (Number(s.hand.bet) || 0) +
-          (Number(s.hand.sideBets?.pair) || 0) +
-          (Number(s.hand.sideBets?.twentyOnePlusThree) || 0);
-      }
-    }
-  }
-
-  if (state.customTables && typeof state.customTables === "object") {
-    for (const ct of Object.values(state.customTables)) {
-      if (!ct || ct.status === "closed") continue;
-      if (isPrivateBankrollRegularTable(ct)) {
-        const stack = Number(ct.balances?.[playerId]) || 0;
-        if (stack > 0) locked += stack;
-      }
-      if (ct.mode === "regular" && ct.phase === "betting" && Array.isArray(ct.seats)) {
-        for (const s of ct.seats) {
-          if (s && s.playerId === playerId && s.hand) {
-            locked +=
-              (Number(s.hand.bet) || 0) +
-              (Number(s.hand.sideBets?.pair) || 0) +
-              (Number(s.hand.sideBets?.twentyOnePlusThree) || 0);
-          }
-        }
-      }
-      if (ct.houseId === playerId && ct.liquidity > 0) {
-        const unbackedBase = Math.max(0, ct.initialLiquidity - (ct.stakedFromWallet || 0));
-        locked += Math.max(0, ct.liquidity - unbackedBase);
-      }
-      if (
-        ct.mode === "tournament" &&
-        ct.roundsPlayed === 0 &&
-        ct.prizePoolCoins > 0 &&
-        ct.balances &&
-        typeof ct.balances[playerId] === "number"
-      ) {
-        locked += Number(ct.tournament?.ticketPrice) || 0;
-      }
-    }
-  }
-
-  return Math.max(0, Math.round(liquid + locked));
-}
-
-export function getSynchronousDurableWallet(
-  playerId: string,
-  currentMatchId?: string
-): { walletCoins: number; found: boolean; lastDailyClaimDay?: string } {
-  const cleanId = (playerId || "").trim();
-  if (!cleanId || cleanId.startsWith("bot_")) {
-    return { walletCoins: DEFAULT_GAME_COINS, found: false };
-  }
-  const local = inMemoryPlayerAccountLedger.get(cleanId);
-  if (
-    !local ||
-    typeof local.walletCoins !== "number" ||
-    !Number.isFinite(local.walletCoins) ||
-    local.walletCoins < 0
-  ) {
-    return { walletCoins: DEFAULT_GAME_COINS, found: false };
-  }
-  const resolvedCoins =
-    currentMatchId &&
-    local.activeMatchId === currentMatchId &&
-    typeof local.liquidWalletCoins === "number" &&
-    local.liquidWalletCoins >= 0
-      ? local.liquidWalletCoins
-      : local.walletCoins;
+function defaultStanding(): WalletStanding {
   return {
-    walletCoins: resolvedCoins,
-    found: true,
-    lastDailyClaimDay: sanitizeDailyClaimDay(local.lastDailyClaimDay),
+    season: 1,
+    walletCoins: DEFAULT_GAME_COINS,
+    netProfit: 0,
+    handsPlayed: 0,
+    handsWon: 0,
+    blackjacks: 0,
+    updatedAtMs: 0,
   };
 }
 
-export async function loadDurablePlayerWallet(
-  playerId: string,
-  currentMatchId?: string
-): Promise<{ walletCoins: number; found: boolean; lastDailyClaimDay?: string }> {
-  const cleanId = (playerId || "").trim();
-  if (!cleanId || cleanId.startsWith("bot_")) {
-    return { walletCoins: DEFAULT_GAME_COINS, found: false };
-  }
-
-  let bestSnap = inMemoryPlayerAccountLedger.get(cleanId) || null;
-
-  if (!isGameDataDisabled()) {
-    try {
-      const schemaOk = await Promise.race<boolean>([
-        ensureBlackjackGameDataSchema(),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 800)),
-      ]);
-      if (schemaOk) {
-        const remoteRec = await Promise.race([
-          randseedPlatformClient.data.get<BlackjackDurablePlayerStanding>(
-            PLAYER_STANDINGS_COLLECTION,
-            cleanId
-          ),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
-        ]);
-        if (
-          remoteRec &&
-          !remoteRec.deleted &&
-          remoteRec.value &&
-          typeof remoteRec.value.walletCoins === "number" &&
-          Number.isFinite(remoteRec.value.walletCoins) &&
-          remoteRec.value.walletCoins >= 0
-        ) {
-          const remoteUpdated = Number(remoteRec.value.updatedAtMs) || 0;
-          const remoteClaimDay = sanitizeDailyClaimDay(remoteRec.value.lastDailyClaimDay);
-          const localClaimDay = sanitizeDailyClaimDay(bestSnap?.lastDailyClaimDay);
-          const mergedClaimDay =
-            remoteClaimDay && localClaimDay
-              ? remoteClaimDay >= localClaimDay
-                ? remoteClaimDay
-                : localClaimDay
-              : remoteClaimDay || localClaimDay;
-
-          if (!bestSnap || remoteUpdated >= (bestSnap.updatedAtMs || 0)) {
-            bestSnap = {
-              walletCoins: Math.round(remoteRec.value.walletCoins),
-              liquidWalletCoins: Math.round(remoteRec.value.walletCoins),
-              activeMatchId: bestSnap?.activeMatchId,
-              netProfit: Math.round(Number(remoteRec.value.netProfit) || 0),
-              handsPlayed: Math.round(Number(remoteRec.value.handsPlayed) || 0),
-              handsWon: Math.round(Number(remoteRec.value.handsWon) || 0),
-              blackjacks: Math.round(Number(remoteRec.value.blackjacks) || 0),
-              ...(mergedClaimDay ? { lastDailyClaimDay: mergedClaimDay } : {}),
-              revision: typeof remoteRec.revision === "number" ? remoteRec.revision : 0,
-              updatedAtMs: remoteUpdated || Date.now(),
-            };
-            inMemoryPlayerAccountLedger.set(cleanId, bestSnap);
-          } else if (mergedClaimDay && bestSnap.lastDailyClaimDay !== mergedClaimDay) {
-            bestSnap.lastDailyClaimDay = mergedClaimDay;
-            inMemoryPlayerAccountLedger.set(cleanId, bestSnap);
-          }
-        }
-      }
-    } catch {
-      // Fall back to in-memory room ledger
-    }
-  }
-
-  if (
-    bestSnap &&
-    typeof bestSnap.walletCoins === "number" &&
-    Number.isFinite(bestSnap.walletCoins) &&
-    bestSnap.walletCoins >= 0
-  ) {
-    const resolvedCoins =
-      currentMatchId &&
-      bestSnap.activeMatchId === currentMatchId &&
-      typeof bestSnap.liquidWalletCoins === "number" &&
-      bestSnap.liquidWalletCoins >= 0
-        ? bestSnap.liquidWalletCoins
-        : bestSnap.walletCoins;
-    return {
-      walletCoins: resolvedCoins,
-      found: true,
-      lastDailyClaimDay: sanitizeDailyClaimDay(bestSnap.lastDailyClaimDay),
-    };
-  }
-
-  return { walletCoins: DEFAULT_GAME_COINS, found: false };
+function checkpoint(state: State) {
+  if (!state.walletLedger) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+  return state.walletLedger;
 }
 
-async function syncStandingToPlatformDataAsync(
-  playerId: string,
-  snap: DurableAccountSnapshot
-): Promise<void> {
-  if (isGameDataDisabled()) return;
+function reservations(target: TableExecutionTarget): Set<string> {
+  const ids = new Set<string>();
+  if ("houseId" in target) {
+    if (target.status === "closed") return ids;
+    if ((target.stakedFromWallet ?? 0) > 0 || (isPrivateBankrollRegularTable(target) && target.liquidity > 0)) {
+      ids.add(target.houseId);
+    }
+    if (isPrivateBankrollRegularTable(target)) {
+      for (const [id, balance] of Object.entries(target.balances)) {
+        if (balance > 0) ids.add(id);
+      }
+    }
+    if (target.mode === "tournament" && target.prizePoolCoins > 0) ids.add(target.houseId);
+  }
+  if (target.mode === "tournament" && target.prizePoolCoins > 0) {
+    for (const id of target.tournamentParticipants ?? Object.keys(target.balances)) ids.add(id);
+  }
+  if (target.phase !== "settled") {
+    for (const seat of target.seats) {
+      if (seat.playerId && seat.hand && (seat.hand.bet > 0 || seat.hand.cards.length > 0)) {
+        ids.add(seat.playerId);
+      }
+    }
+  }
+  return new Set([...ids].filter(isPlayer));
+}
+
+function roomReservations(state: State): Set<string> {
+  const ids = reservations(state);
+  for (const table of Object.values(state.customTables ?? {})) {
+    for (const id of reservations(table)) ids.add(id);
+  }
+  return ids;
+}
+
+function freshHandStats(previous: State, next: State) {
+  const seenRounds = new Set(previous.matchSettledRounds?.map((round) => round.roundId));
+  const changes = new Map<string, { handsPlayed: number; handsWon: number; blackjacks: number }>();
+  for (const round of next.matchSettledRounds ?? []) {
+    if (seenRounds.has(round.roundId)) continue;
+    for (const player of round.settlementUnit?.participants ?? []) {
+      const change = changes.get(player.playerId) ?? { handsPlayed: 0, handsWon: 0, blackjacks: 0 };
+      change.handsPlayed += player.metrics.hands_played ?? 0;
+      change.handsWon += player.metrics.hands_won ?? 0;
+      change.blackjacks += player.metrics.blackjack_count ?? 0;
+      changes.set(player.playerId, change);
+    }
+  }
+  return changes;
+}
+
+function applyAccount(state: State, id: string, account: WalletAccount) {
+  checkpoint(state).accounts[id] = account;
+  const foreignReservation = account.standing?.reservedByMatch && account.standing.reservedByMatch !== state.matchId;
+  syncPlayerRegularBalanceAcrossTables(state, id, foreignReservation ? 0 : account.standing?.walletCoins ?? DEFAULT_GAME_COINS);
+  (state.durableWalletLoadedByPlayer ??= {})[id] = account.standing !== null;
+  const claims = state.lastDailyClaimDayByPlayer ??= {};
+  const lastDay = sanitizeDailyClaimDay(account.standing?.lastDailyClaimDay);
+  if (lastDay) claims[id] = lastDay;
+  else delete claims[id];
+}
+
+function planMutations(previous: State, next: State): WalletMutation[] {
+  const reserved = roomReservations(next);
+  const stats = freshHandStats(previous, next);
+  const accounts = checkpoint(previous).accounts;
+  const ids = new Set([...Object.keys(next.walletCoins), ...reserved, ...stats.keys()]);
+  const mutations: WalletMutation[] = [];
+
+  for (const id of [...ids].filter(isPlayer).sort()) {
+    const account = Object.hasOwn(accounts, id) ? accounts[id] : undefined;
+    if (!account) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+    const standing = account.standing ?? defaultStanding();
+    const neededReservation = reserved.has(id) ? next.matchId : "";
+    const roundStats = stats.get(id);
+    const walletCoins = next.walletCoins[id];
+    const lastDailyClaimDay = next.lastDailyClaimDayByPlayer?.[id] ?? "";
+    const walletChanged = walletCoins !== previous.walletCoins[id] ||
+      lastDailyClaimDay !== (previous.lastDailyClaimDayByPlayer?.[id] ?? "");
+    const heldHere = standing.reservedByMatch === next.matchId;
+    if (!walletChanged && !roundStats && Boolean(neededReservation) === heldHere) continue;
+    if (standing.reservedByMatch && !heldHere) throw new WalletFailure("WALLET_IN_USE");
+    if (!Number.isFinite(walletCoins) || walletCoins < 0 || walletCoins > Number.MAX_SAFE_INTEGER) {
+      throw new WalletFailure("WALLET_INVALID_BALANCE");
+    }
+
+    mutations.push({
+      op: "put",
+      collection: STANDINGS,
+      id,
+      expectedRevision: account.revision,
+      value: {
+        ...standing,
+        walletCoins,
+        netProfit: Math.round(walletCoins - DEFAULT_GAME_COINS) || 0,
+        handsPlayed: standing.handsPlayed + (roundStats?.handsPlayed ?? 0),
+        handsWon: standing.handsWon + (roundStats?.handsWon ?? 0),
+        blackjacks: standing.blackjacks + (roundStats?.blackjacks ?? 0),
+        updatedAtMs: Math.max(standing.updatedAtMs, deterministicTimestampMs(next)),
+        lastDailyClaimDay,
+        reservedByMatch: neededReservation,
+      },
+    });
+  }
+
+  if (mutations.length > MAX_WALLETS_IN_BATCH || reserved.size > MAX_WALLETS_IN_BATCH) {
+    throw new WalletFailure("WALLET_BATCH_TOO_LARGE");
+  }
+  return mutations;
+}
+
+function rejectTick(previous: State, step: Step, code: string, players?: readonly string[]): TickResult<State> {
+  const state = structuredClone(previous);
+  delete checkpoint(state).joinedPlayers;
+  state.elapsedSeconds = step.elapsedSeconds;
+  state.viewRev = (state.viewRev ?? 0) + 1;
+  if (players) state.players = [...players];
+  const history = state.recentClientActionOutcomes ??= {};
+  const actionResults: NonNullable<TickResult<State>["actionResults"]> = [];
+  for (const input of step.inputs) {
+    if (!input.actionId) continue;
+    const outcomes = history[input.playerId] ?? [];
+    const existing = outcomes.find((item) => item.reqId === input.actionId);
+    const outcome = existing ?? { reqId: input.actionId, status: "rejected" as const, code };
+    if (!existing) history[input.playerId] = [...outcomes, outcome].slice(-32);
+    actionResults.push({
+      actionId: input.actionId,
+      status: outcome.status,
+      ...(outcome.code ? { code: outcome.code } : {}),
+    });
+  }
+  return {
+    state,
+    actionResults,
+    persist: true,
+    joinable: computeRoomJoinable(state, players),
+    playerViews: buildCachedRoomPlayerViews(state, players, true) as TickResult<State>["playerViews"],
+  };
+}
+
+function projectTransition<T extends Transition>(result: T, players?: readonly string[]): T {
+  return { ...result, playerViews: buildCachedRoomPlayerViews(result.state, players, true) };
+}
+
+function verifyClosure(next: State) {
+  if (next.forceClose && roomReservations(next).size > 0) {
+    throw new WalletFailure("WALLET_SETTLEMENT_REQUIRED");
+  }
+  for (const table of Object.values(next.customTables ?? {})) {
+    if (table.status === "closed" && reservations({ ...table, status: "waiting" }).size > 0) {
+      throw new WalletFailure("WALLET_SETTLEMENT_REQUIRED");
+    }
+  }
+}
+
+function walletCode(error: unknown): string {
+  if (error instanceof WalletFailure || error instanceof PlatformDataError) return error.code;
+  return "WALLET_DATA_UNAVAILABLE";
+}
+
+async function walletCallback<T>(run: () => Promise<T>): Promise<T> {
   try {
-    const ok = await ensureBlackjackGameDataSchema();
-    if (!ok) return;
-    const cleanInt = (n: number) => {
-      const v = Math.round(Number(n) || 0);
-      return Object.is(v, -0) ? 0 : v;
-    };
-    const standingValue: BlackjackDurablePlayerStanding = {
-      season: 1,
-      netProfit: cleanInt(snap.netProfit),
-      handsPlayed: cleanInt(snap.handsPlayed),
-      handsWon: cleanInt(snap.handsWon),
-      blackjacks: cleanInt(snap.blackjacks),
-      walletCoins: Math.max(0, cleanInt(snap.walletCoins)),
-      ...(doesGameDataSupportDailyClaimField()
-        ? { lastDailyClaimDay: sanitizeDailyClaimDay(snap.lastDailyClaimDay) || "" }
-        : {}),
-      updatedAtMs: cleanInt(snap.updatedAtMs),
-    };
-    const idempotencyKey = `wb_${playerId.slice(0, 32)}_${snap.updatedAtMs}_${Math.random()
-      .toString(36)
-      .slice(2, 7)}`.replace(/[^A-Za-z0-9._:-]/g, "_");
-    try {
-      const receipt = await randseedPlatformClient.data.put<BlackjackDurablePlayerStanding>({
-        idempotencyKey,
-        collection: PLAYER_STANDINGS_COLLECTION,
-        id: playerId,
-        expectedRevision: snap.revision || 0,
-        value: standingValue,
-      });
-      const newRev = receipt?.items?.[0]?.revision;
-      if (typeof newRev === "number") {
-        const cur = inMemoryPlayerAccountLedger.get(playerId);
-        if (cur) cur.revision = newRev;
-      }
-    } catch (putErr) {
-      if (putErr instanceof PlatformDataError && putErr.status === 409) {
-        const latest = await randseedPlatformClient.data.get<BlackjackDurablePlayerStanding>(
-          PLAYER_STANDINGS_COLLECTION,
-          playerId
-        );
-        const latestRev = typeof latest?.revision === "number" ? latest.revision : 0;
-        const retryReceipt = await randseedPlatformClient.data.put<BlackjackDurablePlayerStanding>({
-          idempotencyKey: `${idempotencyKey}_r`,
-          collection: PLAYER_STANDINGS_COLLECTION,
-          id: playerId,
-          expectedRevision: latestRev,
-          value: standingValue,
-        });
-        const newRev = retryReceipt?.items?.[0]?.revision;
-        if (typeof newRev === "number") {
-          const cur = inMemoryPlayerAccountLedger.get(playerId);
-          if (cur) cur.revision = newRev;
-        }
-      }
-    }
-  } catch {
-    // Non-fatal background sync
+    return await run();
+  } catch (error) {
+    if (error instanceof SdkProtocolError) throw error;
+    const code = walletCode(error);
+    console.warn("[Royal Hold'em wallet]", code);
+    const retryable = error instanceof PlatformDataError ? error.retryable : code === "WALLET_DATA_UNAVAILABLE";
+    throw new SdkProtocolError(retryable ? "INTERNAL_ERROR" : "CALLBACK_FAILED", code);
   }
 }
 
-export function persistRoomWalletsToDurableStore(
-  state: RoyalBlackjackRoomState,
-  onlyPlayerIds?: string[]
-): void {
-  if (Array.isArray(state.roundHistory) && state.roundHistory.length > 0) {
-    const seen = new Set<string>();
-    const merged: RoomRoundSummary[] = [];
-    for (const r of [...state.roundHistory, ...persistedPrimaryRoundHistory]) {
-      if (!r || !r.roundId || seen.has(r.roundId)) continue;
-      seen.add(r.roundId);
-      merged.push(r);
-    }
-    persistedPrimaryRoundHistory = merged.slice(0, 50);
-  }
-  if (Array.isArray(state.matchSettledRounds) && state.matchSettledRounds.length > 0) {
-    const seen = new Set<string>();
-    const merged: ArchivedRoundPayload[] = [];
-    for (const r of [...persistedRecentSettledRounds, ...state.matchSettledRounds]) {
-      if (!r || !r.roundId || seen.has(r.roundId)) continue;
-      seen.add(r.roundId);
-      merged.push(r);
-    }
-    persistedRecentSettledRounds = merged.slice(-100);
+const platform = new PlatformClient({
+  fetch: (input, init) => globalThis.fetch(input, { ...init, signal: AbortSignal.timeout(900) }),
+});
+
+export function createHostedRoomServer(
+  data: Data = platform.data,
+): GameServer<State, BlackjackPlayerInput, BlackjackHostCommand> {
+  let schemas: Promise<unknown> | undefined;
+  function registerSchemas() {
+    return schemas ??= Promise.all([
+      data.registerSchema(STANDINGS, standingsSchema),
+      data.registerSchema(COMMITS, commitsSchema),
+    ]).catch((error) => {
+      schemas = undefined;
+      throw error;
+    });
   }
 
-  const candidateIds =
-    onlyPlayerIds && onlyPlayerIds.length > 0
-      ? onlyPlayerIds
-      : Array.from(
-          new Set([
-            ...(state.players || []),
-            ...Object.keys(state.walletCoins || {}),
-          ])
-        );
+  async function readWallet(id: string): Promise<WalletAccount> {
+    const record = await data.get<WalletStanding>(STANDINGS, id);
+    if (record === null) return { revision: 0, standing: null };
+    if (record?.deleted === true) throw new WalletFailure("WALLET_RETIRED");
+    const standing = record?.value;
+    if (!standing || record.id !== id || record.deleted !== false ||
+        !Number.isSafeInteger(record.revision) || record.revision < 1 ||
+        !Number.isFinite(standing.walletCoins) || standing.walletCoins < 0 ||
+        !Number.isFinite(standing.updatedAtMs) || !Number.isFinite(standing.season) ||
+        ![standing.netProfit, standing.handsPlayed, standing.handsWon, standing.blackjacks].every(Number.isSafeInteger) ||
+        (standing.reservedByMatch !== undefined && typeof standing.reservedByMatch !== "string")) {
+      throw new WalletFailure("WALLET_INVALID_RECORD");
+    }
+    return { revision: record.revision, standing };
+  }
 
-  const nowMs = Date.now();
-  for (const rawPid of candidateIds) {
-    const pid = (rawPid || "").trim();
-    if (!pid || pid.startsWith("bot_")) continue;
-    if (typeof state.walletCoins?.[pid] !== "number") continue;
+  async function readCommit(id: string): Promise<CommitRecord> {
+    const record = await data.get<Commit>(COMMITS, id);
+    if (record !== null && (record?.id !== id || record.deleted !== false ||
+        !Number.isSafeInteger(record.revision) || record.revision < 1 ||
+        typeof record.value?.operationId !== "string")) {
+      throw new WalletFailure("WALLET_INVALID_COMMIT");
+    }
+    return record;
+  }
 
-    const totalAccountCoins = computePlayerTotalAccountCoinsInRoom(state, pid);
-    const liquidCoins = Math.max(0, Math.round(state.walletCoins[pid]));
-    if (!Number.isFinite(totalAccountCoins) || totalAccountCoins < 0) continue;
+  function matchesCommit(record: CommitRecord, revision: number, operationId: string) {
+    return record?.revision === revision + 1 && record.value?.operationId === operationId;
+  }
 
-    const prev = inMemoryPlayerAccountLedger.get(pid);
-    const stateClaimDay = sanitizeDailyClaimDay(state.lastDailyClaimDayByPlayer?.[pid]);
-    const prevClaimDay = sanitizeDailyClaimDay(prev?.lastDailyClaimDay);
-    const mergedClaimDay =
-      stateClaimDay && prevClaimDay
-        ? stateClaimDay >= prevClaimDay
-          ? stateClaimDay
-          : prevClaimDay
-        : stateClaimDay || prevClaimDay;
+  async function confirmCommit(request: GameDataWriteRequest<WalletStanding | Commit>, marker: GameDataPutMutation<Commit>) {
+    const { id, expectedRevision, value: { operationId } } = marker;
+    const readback = await readCommit(id);
+    if (matchesCommit(readback, expectedRevision, operationId)) return;
+    if ((readback?.revision ?? 0) !== expectedRevision) {
+      throw new WalletFailure("WALLET_CHECKPOINT_MISMATCH");
+    }
 
-    let handsPlayed = 0;
-    let handsWon = 0;
-    let blackjacks = 0;
-    const netProfit = totalAccountCoins - DEFAULT_GAME_COINS;
-    for (const r of persistedRecentSettledRounds) {
-      for (const sr of r.seatResults || []) {
-        if (sr.userId !== pid) continue;
-        handsPlayed += 1;
-        const act = String(sr.action || "").toLowerCase();
-        if (act.includes("won") || act.includes("blackjack") || (sr.net || 0) > 0) {
-          handsWon += 1;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const receipt = await data.mutate(request);
+        if (receipt?.idempotencyKey === request.idempotencyKey &&
+            Array.isArray(receipt.items) && receipt.items.length === request.mutations.length &&
+            request.mutations.every((mutation) => receipt.items.some((item) =>
+              item?.id === mutation.id && item.collection === mutation.collection &&
+              item.deleted === false && item.revision === mutation.expectedRevision + 1))) return;
+        throw new WalletFailure("WALLET_INVALID_RECEIPT");
+      } catch (error) {
+        if (error instanceof PlatformDataError && error.code === "GAME_DATA_DISABLED") throw error;
+        const confirmed = await readCommit(id);
+        if (matchesCommit(confirmed, expectedRevision, operationId)) return;
+        if ((confirmed?.revision ?? 0) !== expectedRevision) {
+          throw new WalletFailure("WALLET_CHECKPOINT_MISMATCH");
         }
-        if (act.includes("blackjack")) {
-          blackjacks += 1;
+        if (attempt === 1 || (error instanceof PlatformDataError &&
+            !error.retryable && !["GAME_DATA_INVALID_RESPONSE", "GAME_DATA_HTTP_ERROR"].includes(error.code))) {
+          throw error;
         }
+        // Repeat the exact request after an uncertain response in this callback.
       }
     }
-
-    const walletChanged =
-      !prev ||
-      prev.walletCoins !== totalAccountCoins ||
-      prev.liquidWalletCoins !== liquidCoins ||
-      prev.activeMatchId !== state.matchId ||
-      prev.handsPlayed !== handsPlayed ||
-      (mergedClaimDay || "") !== (prevClaimDay || "");
-
-    if (!walletChanged) continue;
-
-    const nextSnap: DurableAccountSnapshot = {
-      walletCoins: totalAccountCoins,
-      liquidWalletCoins: liquidCoins,
-      activeMatchId: state.matchId,
-      netProfit,
-      handsPlayed: Math.max(handsPlayed, prev?.handsPlayed || 0),
-      handsWon: Math.max(handsWon, prev?.handsWon || 0),
-      blackjacks: Math.max(blackjacks, prev?.blackjacks || 0),
-      ...(mergedClaimDay ? { lastDailyClaimDay: mergedClaimDay } : {}),
-      revision: prev?.revision || 0,
-      updatedAtMs: nowMs,
-    };
-    inMemoryPlayerAccountLedger.set(pid, nextSnap);
-
-    if (
-      !prev ||
-      prev.walletCoins !== totalAccountCoins ||
-      prev.handsPlayed !== nextSnap.handsPlayed ||
-      (mergedClaimDay || "") !== (prevClaimDay || "")
-    ) {
-      void syncStandingToPlatformDataAsync(pid, nextSnap);
-    }
   }
+
+  async function commitTransition(previous: State, next: State, identity: unknown, mutations: WalletMutation[]) {
+    if (mutations.length === 0) return;
+    await registerSchemas();
+    const revision = checkpoint(previous).revision;
+    const operationId = digest([previous.matchId, revision, previous.viewRev, identity, mutations]);
+    const marker: GameDataPutMutation<Commit> = {
+      op: "put",
+      collection: COMMITS,
+      id: digest(previous.matchId),
+      expectedRevision: revision,
+      value: { operationId },
+    };
+    await confirmCommit({ idempotencyKey: operationId, mutations: [...mutations, marker] }, marker);
+    for (const mutation of mutations) {
+      checkpoint(next).accounts[mutation.id] = {
+        revision: mutation.expectedRevision + 1,
+        standing: mutation.value,
+      };
+      (next.durableWalletLoadedByPlayer ??= {})[mutation.id] = true;
+    }
+    checkpoint(next).revision = revision + 1;
+  }
+
+  return {
+    ...royalBlackjackGameServer,
+    durability: "strict",
+
+    init: (config) => walletCallback(async () => {
+      await registerSchemas();
+      if (await readCommit(digest(config.matchId))) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+      const ids = config.players.filter(isPlayer);
+      const accounts = await Promise.all(ids.map(async (id) => [id, await readWallet(id)] as const));
+      // Initial wallets are loaded from Game Data. Room options can select the rules.
+      const result = await royalBlackjackGameServer.init({
+        ...config,
+        options: { ...config.options, initialWalletCoins: undefined },
+        carryover: undefined,
+      });
+      result.state.walletLedger = { revision: 0, accounts: {} };
+      for (const [id, account] of accounts) {
+        if (account.standing?.reservedByMatch === config.matchId) {
+          throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+        }
+        applyAccount(result.state, id, account);
+      }
+      result.state.totalTokensIssued = accounts.filter(([, account]) => account.standing === null).length * DEFAULT_GAME_COINS;
+      return projectTransition(result);
+    }),
+
+    onPlayerJoin: (id, previous, players) => walletCallback(async () => {
+      const result = await royalBlackjackGameServer.onPlayerJoin(id, previous, players);
+      if (isPlayer(id) && !Object.hasOwn(checkpoint(previous).accounts, id)) {
+        await registerSchemas();
+        const account = await readWallet(id);
+        if (account.standing?.reservedByMatch === previous.matchId) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+        applyAccount(result.state, id, account);
+        (checkpoint(result.state).joinedPlayers ??= []).push(id);
+      }
+      return projectTransition(result, result.state.players);
+    }),
+
+    onCommand: (cmd, previous, players) => walletCallback(async () => {
+      if (cmd.type === "close_table" || cmd.data?.action === "close_table") {
+        const target = resolveTableTarget(previous, cmd.data?.tableId);
+        const active = target && target !== previous ? reservations(target) : roomReservations(previous);
+        if (active.size) throw new WalletFailure("WALLET_SETTLEMENT_REQUIRED");
+      }
+      // The stream calls lifecycle handlers before tick in the same Room transition.
+      // Keep wallet mutations in tick so there is just one Game Data commit to reconcile.
+      const state = structuredClone(previous);
+      if (players) state.players = [...players];
+      (checkpoint(state).commands ??= []).push(cmd);
+      return projectTransition({ state, joinable: computeRoomJoinable(state, players) }, players);
+    }),
+
+    tick: (step, previous, players) => walletCallback(async () => {
+      const ledger = checkpoint(previous);
+      const commands = [...(ledger.commands ?? []), ...(step.commands ?? [])];
+      const result = await royalBlackjackGameServer.tick({ ...step, commands }, previous, players);
+      if (result.state.viewRev === previous.viewRev && !ledger.joinedPlayers?.length) return result;
+      // Even the idle tick can share its input state's checkpoint object.
+      result.state.walletLedger = { revision: ledger.revision, accounts: { ...ledger.accounts } };
+      verifyClosure(result.state);
+      let mutations: WalletMutation[];
+      try {
+        mutations = planMutations(previous, result.state);
+      } catch (error) {
+        const code = walletCode(error);
+        if (step.inputs.length && ["WALLET_BATCH_TOO_LARGE", "WALLET_IN_USE"].includes(code)) {
+          return rejectTick(previous, step, code, players);
+        }
+        throw error;
+      }
+
+      try {
+        await commitTransition(previous, result.state, ["tick", step.tick, step.inputs, commands], mutations);
+      } catch (error) {
+        if (!(error instanceof PlatformDataError) || error.code !== "DATA_REVISION_CONFLICT") throw error;
+        const refreshed = structuredClone(previous);
+        let refreshedWallets = 0;
+        for (const mutation of mutations) {
+          const { id, expectedRevision } = mutation;
+          const account = await readWallet(id);
+          if (account.revision === expectedRevision) continue;
+          if (checkpoint(previous).accounts[id]?.standing?.reservedByMatch === previous.matchId ||
+              account.standing?.reservedByMatch === previous.matchId) {
+            throw new WalletFailure("WALLET_CHECKPOINT_MISMATCH");
+          }
+          applyAccount(refreshed, id, account);
+          refreshedWallets += 1;
+        }
+        if (!refreshedWallets) throw error;
+        return rejectTick(refreshed, step, "WALLET_CHANGED", players);
+      }
+
+      // A watcher in another room can refresh its balance once the reservation
+      // has cleared. Its current input has already been refused for spending.
+      const foreignPlayers = new Set(step.inputs.map((input) => input.playerId).filter((id) => {
+        const reservation = ledger.accounts[id]?.standing?.reservedByMatch;
+        return reservation && reservation !== previous.matchId;
+      }));
+      let refreshedWallet = false;
+      for (const id of foreignPlayers) {
+        try {
+          const account = await readWallet(id);
+          if (account.standing?.reservedByMatch !== previous.matchId &&
+              account.revision !== ledger.accounts[id].revision) {
+            applyAccount(result.state, id, account);
+            refreshedWallet = true;
+          }
+        } catch (error) {
+          console.warn("[Royal Hold'em wallet refresh]", walletCode(error));
+        }
+      }
+      return mutations.length || refreshedWallet ? projectTransition(result, players) : result;
+    }),
+  };
 }

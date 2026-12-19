@@ -11,6 +11,7 @@ import { DEFAULT_RUNTIME_VIEWPORT, safeGetRandseedHostOrigin } from "./env";
 
 let runtimeClientInstance: RuntimeClient | null = null;
 let runtimeInitPromise: Promise<RuntimeClient | null> | null = null;
+let readyRuntimeClient: RuntimeClient | null = null;
 
 export function getRuntimeClientInstance(): RuntimeClient | null {
   return runtimeClientInstance;
@@ -18,8 +19,8 @@ export function getRuntimeClientInstance(): RuntimeClient | null {
 
 export async function initRandseedRuntime(): Promise<RuntimeClient | null> {
   if (typeof window === "undefined") return null;
-  if (runtimeClientInstance) return runtimeClientInstance;
   if (runtimeInitPromise) return runtimeInitPromise;
+  if (runtimeClientInstance) return runtimeClientInstance;
 
   const hostOrigin = safeGetRandseedHostOrigin();
   const isInIframe = (() => {
@@ -58,7 +59,6 @@ export async function initRandseedRuntime(): Promise<RuntimeClient | null> {
         soundManager.setMuted(muted);
       }
 
-      client.markReady();
       return client;
     } catch {
       runtimeClientInstance = null;
@@ -69,6 +69,13 @@ export async function initRandseedRuntime(): Promise<RuntimeClient | null> {
   })();
 
   return runtimeInitPromise;
+}
+
+export async function markRandseedGameReady(signal: AbortSignal): Promise<void> {
+  const client = await initRandseedRuntime();
+  if (signal.aborted || !client || readyRuntimeClient === client) return;
+  client.markReady();
+  readyRuntimeClient = client;
 }
 
 export async function requestRandseedFullscreen(): Promise<boolean> {

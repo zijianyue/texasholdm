@@ -357,7 +357,7 @@ test("normalizeActionResultCode enforces 1..128 byte [A-Za-z0-9._:-] format for 
 
   assert.equal(normalizeActionResultCode("!!! 支付异常 ???"), "ACTION_REJECTED");
 
-  // End-to-end buy_coins rejection returns protocol-valid code (with valid guard -> INVALID_AMOUNT, without guard -> ACTION_PRECONDITION_FAILED)
+  // The legacy purchase input cannot credit coins.
   const p1 = "player_buy_coins_1";
   const initRes = await royalBlackjackGameServer.init({
     matchId: "match_buy_coins_code",
@@ -374,7 +374,7 @@ test("normalizeActionResultCode enforces 1..128 byte [A-Za-z0-9._:-] format for 
     { playerId: p1, actionId: "buy_no_guard", data: { action: "buy_coins", usdAmount: 10 } },
   ]);
   assert.equal(res.actionResults?.[0]?.status, "rejected");
-  assert.equal(res.actionResults?.[0]?.code, "INVALID_AMOUNT");
+  assert.equal(res.actionResults?.[0]?.code, "PURCHASE_UNAVAILABLE");
   assertPlatformGuardFormat(res.actionResults?.[0]?.code, "buy_coins rejected code");
   assert.equal(res.actionResults?.[1]?.status, "rejected");
   assert.equal(res.actionResults?.[1]?.code, ACTION_PRECONDITION_FAILED_CODE);

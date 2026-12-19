@@ -1,5 +1,5 @@
 import { createGameServer } from "@randseed/server-sdk";
-import { royalBlackjackGameServer } from "./royalBlackjackRoomServer";
+import { createHostedRoomServer } from "./room/durableLedger";
 
 /**
  * 标准 RandSeed Wire Protocol (room-host-v1 / session-v1) 容器微服务入口（Node.js / TypeScript）。
@@ -24,10 +24,10 @@ if (!gameId || !/^[A-Za-z0-9_-]{1,64}$/.test(gameId)) {
   throw new Error("The RandSeed runtime must provide a valid RANDSEED_GAME_ID.");
 }
 
-const server = createGameServer(royalBlackjackGameServer, port);
+const server = createGameServer(createHostedRoomServer(), port);
 
 server.once("listening", () => {
   console.log(
-    `[RandSeed Wire Protocol] Royal BlackJack Room Server (gameId: ${gameId}) listening on port ${port}`
+    `[RandSeed Wire Protocol] Royal Hold'em Room Server (gameId: ${gameId}) listening on port ${port}`
   );
 });

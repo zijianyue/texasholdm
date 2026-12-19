@@ -11,7 +11,7 @@ import { AnimatePresence } from 'motion/react';
 import { ConfirmModal } from './components/blackjack/ConfirmModal';
 import { PrivateTablePinGate } from './components/blackjack/PrivateTablePinGate';
 import { PrivateSettlementReceiptBanner } from './components/blackjack/PrivateTableFinanceModals';
-import { initRandseedRuntime } from './lib/randseedRuntime';
+import { initRandseedRuntime, markRandseedGameReady } from './lib/randseedRuntime';
 import { initRandseedAgentBridge, stopRandseedAgentBridge } from './lib/randseedAgentBridge';
 
 function GameLayout() {
@@ -27,6 +27,7 @@ function GameLayout() {
     recentPrivateSettlements,
     roomStatus,
     hasReceivedRoomSnapshot,
+    isMatchTransitioning,
     verifyTableCode,
     unlockTableBalance,
     leaveTable,
@@ -116,6 +117,16 @@ function GameLayout() {
   useEffect(() => {
     login('Player');
   }, [login]);
+
+  const primaryTable = tables.table_1;
+  const isPlayable = roomStatus === 'connected' && hasReceivedRoomSnapshot && !isMatchTransitioning &&
+    Boolean(currentUser && currentUser.id !== 'connecting_player' && primaryTable && primaryTable.status !== 'closed');
+  useEffect(() => {
+    if (!isPlayable) return;
+    const controller = new AbortController();
+    void markRandseedGameReady(controller.signal).catch(() => {});
+    return () => controller.abort();
+  }, [isPlayable]);
 
   // Reconnect room automatically if browser regains network while disconnected
   useEffect(() => {

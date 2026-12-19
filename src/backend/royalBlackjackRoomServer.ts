@@ -28,14 +28,6 @@ export {
   calculateHandScore,
   evaluateSideBets,
 } from "./room/deckAndVrf";
-export {
-  randseedPlatformClient,
-  syncPlatformPlayerProfilesIntoState,
-  PLAYER_STANDINGS_COLLECTION,
-  ROYAL_BLACKJACK_GAME_DATA_SCHEMA,
-  ensureBlackjackGameDataSchema,
-  type BlackjackDurablePlayerStanding,
-} from "./room/durableLedger";
 export { buildRoomPlayerViews } from "./room/walletAndPrivate";
 export { ROYAL_BLACKJACK_RESULT_DEFINITION } from "./room/holdemSettle";
 export { buildBlackjackAgentObservation, projectAgentPlayerView } from "./room/agentView";

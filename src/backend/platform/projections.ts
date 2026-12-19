@@ -4,6 +4,10 @@ import type {
   RoomSeatState,
   OnlineSubTableState,
 } from '../royalBlackjackRoomServer';
+import type { ArchivedRoundPayload, RoomRoundSummary } from '../room/types';
+import { isPrivateBankrollRegularTable } from '../room/types';
+import type { HoldemTableState } from '../holdem/types';
+import { isPublicHoldemHand } from '../room/handVisibility';
 import {
   buildPlayerRoomActionGuards,
   buildPublicTableActionGuards,
@@ -52,10 +56,10 @@ function projectSeatsPublic(
   playerNames: Record<string, string>,
   playerAvatars: Record<string, string>,
   hideSecretBets: boolean,
-  revealShowdownCards: boolean
+  holdem?: HoldemTableState | null
 ) {
   return seats.map((s: RoomSeatState) => {
-    const canRevealCards = Boolean(revealShowdownCards && s.hand && !s.hand.folded);
+    const canRevealCards = isPublicHoldemHand(holdem, s.hand?.folded);
     return {
       seatIndex: s.seatIndex,
       playerId: s.playerId,
@@ -70,23 +74,38 @@ function projectSeatsPublic(
               canRevealCards ? { ...c, isHidden: false } : { ...MASKED_CARD }
             ),
             bet: hideSecretBets ? 0 : s.hand.bet,
-            streetBet: s.hand.streetBet || 0,
-            totalCommitted: s.hand.totalCommitted ?? s.hand.bet ?? 0,
+            streetBet: hideSecretBets ? 0 : s.hand.streetBet || 0,
+            totalCommitted: hideSecretBets ? 0 : s.hand.totalCommitted ?? s.hand.bet ?? 0,
             folded: Boolean(s.hand.folded),
             allIn: Boolean(s.hand.allIn),
             lastAction: s.hand.lastAction,
             handRankLabel: canRevealCards ? s.hand.handRankLabel || '' : '',
             bestFiveKeys: canRevealCards ? s.hand.bestFiveKeys || [] : [],
-            insuranceBet: s.hand.insuranceBet,
+            insuranceBet: hideSecretBets ? 0 : s.hand.insuranceBet,
             sideBets: hideSecretBets ? { pair: 0, twentyOnePlusThree: 0 } : s.hand.sideBets,
             sideBetPairWon: s.hand.sideBetPairWon,
             sideBetPlus3Won: s.hand.sideBetPlus3Won,
             status: s.hand.status,
-            score: s.hand.score,
+            score: canRevealCards ? s.hand.score : 0,
           }
         : null,
     };
   });
+}
+
+export function projectRoundSummary<T extends RoomRoundSummary>(round: T): T {
+  return {
+    ...round,
+    seatResults: round.seatResults.map((seat) => {
+      if (seat.cardsRevealed === true) return seat;
+      const { score, handRankLabel, ...result } = seat;
+      return result;
+    }),
+  };
+}
+
+export function projectArchivedRounds(rounds: ArchivedRoundPayload[]) {
+  return rounds.map(({ settlementUnit, ...round }) => projectRoundSummary(round));
 }
 
 function projectSingleSubTablePublic(
@@ -96,23 +115,19 @@ function projectSingleSubTablePublic(
 ) {
   const sanitizedDealer = ct.dealerHand
     ? {
-        score: ct.dealerHand.score,
+        score: ct.dealerHand.cards.some((card) => card.isHidden) ? 0 : ct.dealerHand.score,
         status: ct.dealerHand.status,
         cards: ct.dealerHand.cards.map((c) => (c.isHidden ? { ...MASKED_CARD } : c)),
       }
     : null;
 
   const hideSecretBets = ct.mode === 'tournament' && ct.phase === 'betting';
-  const revealShowdownCards =
-    (ct.phase === 'dealer_turn' || ct.phase === 'settled' || ct.holdem?.street === 'showdown') &&
-    ct.holdem?.showdownReason !== 'fold';
-
   const publicSeats = projectSeatsPublic(
     ct.seats,
     playerNames,
     playerAvatars,
     hideSecretBets,
-    revealShowdownCards
+    ct.holdem
   );
 
   const hasPin = Boolean(ct.tableCode && /^\d{4}$/.test(String(ct.tableCode)));
@@ -153,13 +168,13 @@ function projectSingleSubTablePublic(
     holdem: ct.holdem || null,
     dealerButtonSeatIndex: ct.dealerButtonSeatIndex ?? -1,
     seats: publicSeats,
-    balances: ct.balances || {},
+    balances: ct.mode === 'tournament' || isPrivateBankrollRegularTable(ct) ? ct.balances || {} : {},
     buyInsByPlayer: ct.buyInsByPlayer || {},
     prizePoolCoins: ct.prizePoolCoins || 0,
     tournament: ct.tournament || null,
     tournamentHistory: Array.isArray(ct.tournamentHistory) ? ct.tournamentHistory.slice(0, 10) : [],
-    lastRoundSummary: ct.lastRoundSummary || null,
-    roundHistory: Array.isArray(ct.roundHistory) ? ct.roundHistory.slice(0, 50) : [],
+    lastRoundSummary: ct.lastRoundSummary ? projectRoundSummary(ct.lastRoundSummary) : null,
+    roundHistory: (ct.roundHistory || []).slice(0, 50).map(projectRoundSummary),
     lastTipEvent: ct.lastTipEvent || null,
     actionGuards: buildPublicTableActionGuards(ct),
   };
@@ -171,23 +186,19 @@ export function projectBlackjackRoomState(state: RoyalBlackjackRoomState): State
 
   const sanitizedDealer = state.dealerHand
     ? {
-        score: state.dealerHand.score,
+        score: state.dealerHand.cards.some((card) => card.isHidden) ? 0 : state.dealerHand.score,
         status: state.dealerHand.status,
         cards: state.dealerHand.cards.map((c) => (c.isHidden ? { ...MASKED_CARD } : c)),
       }
     : null;
 
   const hideSecretBets = state.mode === 'tournament' && state.phase === 'betting';
-  const revealPrimaryShowdown =
-    (state.phase === 'dealer_turn' || state.phase === 'settled' || state.holdem?.street === 'showdown') &&
-    state.holdem?.showdownReason !== 'fold';
-
   const publicSeats = projectSeatsPublic(
     state.seats,
     playerNames,
     playerAvatars,
     hideSecretBets,
-    revealPrimaryShowdown
+    state.holdem
   );
 
   const publicCustomTables: Record<string, ReturnType<typeof projectSingleSubTablePublic>> = {};
@@ -226,16 +237,14 @@ export function projectBlackjackRoomState(state: RoyalBlackjackRoomState): State
     holdem: state.holdem || null,
     dealerButtonSeatIndex: state.dealerButtonSeatIndex ?? -1,
     seats: publicSeats,
-    balances: state.balances,
+    balances: state.mode === 'tournament' ? state.balances : {},
     prizePoolCoins: state.prizePoolCoins,
     tournament: state.tournament || null,
     tournamentHistory: Array.isArray(state.tournamentHistory) ? state.tournamentHistory.slice(0, 10) : [],
-    lastRoundSummary: state.lastRoundSummary || null,
-    roundHistory: Array.isArray(state.roundHistory) ? state.roundHistory.slice(0, 50) : [],
-    matchSettledRounds: Array.isArray(state.matchSettledRounds) ? state.matchSettledRounds.slice(0, 100) : [],
+    lastRoundSummary: state.lastRoundSummary ? projectRoundSummary(state.lastRoundSummary) : null,
+    roundHistory: (state.roundHistory || []).slice(0, 50).map(projectRoundSummary),
+    matchSettledRounds: projectArchivedRounds((state.matchSettledRounds || []).slice(0, 100)),
     matchTournamentResults: Array.isArray(state.matchTournamentResults) ? state.matchTournamentResults.slice(0, 30) : [],
-    durableWalletLoadedByPlayer: state.durableWalletLoadedByPlayer || {},
-    lastDailyClaimDayByPlayer: state.lastDailyClaimDayByPlayer || {},
     lastTipEvent: state.lastTipEvent || null,
     actionGuards: buildPublicTableActionGuards(state),
     customTables: publicCustomTables,
@@ -257,16 +266,21 @@ export function projectBlackjackRoomState(state: RoyalBlackjackRoomState): State
         actualBet: s.hand?.bet || 0,
         sideBets: s.hand?.sideBets || { pair: 0, twentyOnePlusThree: 0 },
         holeCards: (s.hand?.cards || []).map((c) => ({ ...c, isHidden: false })),
+        score: s.hand?.score || 0,
         handRankLabel: s.hand?.handRankLabel || '',
         bestFiveKeys: s.hand?.bestFiveKeys || [],
       }));
 
     const ownedTableCodes: Record<string, string> = {};
+    const tableBalances: Record<string, number> = {};
     if (state.customTables) {
       for (const [tid, ct] of Object.entries(state.customTables)) {
         if (!ct || ct.status === 'closed') continue;
         if (ct.houseId === pid && ct.tableCode) {
           ownedTableCodes[tid] = ct.tableCode;
+        }
+        if (ct.mode === 'regular' && !isPrivateBankrollRegularTable(ct) && typeof ct.balances[pid] === 'number') {
+          tableBalances[tid] = ct.balances[pid];
         }
         for (const s of ct.seats) {
           if (s.playerId === pid) {
@@ -276,6 +290,7 @@ export function projectBlackjackRoomState(state: RoyalBlackjackRoomState): State
               actualBet: s.hand?.bet || 0,
               sideBets: s.hand?.sideBets || { pair: 0, twentyOnePlusThree: 0 },
               holeCards: (s.hand?.cards || []).map((c) => ({ ...c, isHidden: false })),
+              score: s.hand?.score || 0,
               handRankLabel: s.hand?.handRankLabel || '',
               bestFiveKeys: s.hand?.bestFiveKeys || [],
             });
@@ -289,6 +304,9 @@ export function projectBlackjackRoomState(state: RoyalBlackjackRoomState): State
       isGameOwner: ownerSet.has(pid),
       balance: state.balances[pid] || 0,
       walletCoins: state.walletCoins[pid] || 0,
+      tableBalances,
+      durableWalletLoaded: state.durableWalletLoadedByPlayer?.[pid] ?? false,
+      lastDailyClaimDay: state.lastDailyClaimDayByPlayer?.[pid] ?? null,
       mySeats,
       actionGuardsByTable: buildPlayerRoomActionGuards(state, pid),
       unlockedTableIds: state.unlockedTablesByPlayer?.[pid] || [],

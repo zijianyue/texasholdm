@@ -1,7 +1,6 @@
 import { ChaCha20Rng } from "../serverSdk/core";
 import { gameRules } from "../../config/gameRules";
 import { resolveStateRootSeed, shuffleShoeWithVrfRng } from "./deckAndVrf";
-import { persistRoomWalletsToDurableStore } from "./durableLedger";
 import { prepareNextBettingPhaseIfSettled } from "./holdemHelpers";
 import {
   settleAndClosePrivateRegularTable,
@@ -42,7 +41,7 @@ export function reconcileOnlineRoomTables(state: RoyalBlackjackRoomState): void 
       ct.expiresAt = ct.emptySince + maxHostingMs;
       if (nowMs >= ct.expiresAt && ct.emptySince > 0 && nowMs > ct.emptySince) {
         if (isPrivateBankrollRegularTable(ct)) {
-          settleAndClosePrivateRegularTable(state, ct, undefined, "table_closed");
+          settleAndClosePrivateRegularTable(state, ct, "table_closed");
         } else {
           if (ct.mode === "tournament" && ct.roundsPlayed === 0 && ct.prizePoolCoins > 0) {
             for (const [uid] of Object.entries(ct.balances)) {
@@ -158,7 +157,8 @@ export function applyEconomyTargetAction(
   target: TableExecutionTarget,
   playerId: string,
   data: BlackjackPlayerInput,
-  broadcasts: unknown[]
+  broadcasts: unknown[],
+  receivedAtMs?: number
 ): InputApplyOutcome | null {
   if (data.action === "table_buy_in") {
     if (!isSubTable(target) || !isPrivateBankrollRegularTable(target)) {
@@ -174,18 +174,18 @@ export function applyEconomyTargetAction(
     target.balances[playerId] = (target.balances[playerId] || 0) + amt;
     if (!target.buyInsByPlayer) target.buyInsByPlayer = {};
     target.buyInsByPlayer[playerId] = (target.buyInsByPlayer[playerId] || 0) + amt;
-    persistRoomWalletsToDurableStore(state, [playerId]);
     return { status: "applied" };
   }
 
   if (data.action === "claim_refill") {
+    if (state.walletLedger || typeof receivedAtMs !== "number" || !Number.isSafeInteger(receivedAtMs) ||
+        receivedAtMs <= 0 || receivedAtMs >= Date.UTC(10000, 0, 1)) {
+      return { status: "rejected", code: "DAILY_CLAIM_TIME_UNAVAILABLE" };
+    }
     if (!state.lastDailyClaimDayByPlayer) state.lastDailyClaimDayByPlayer = {};
-    const rawDay = typeof data.claimDay === "string" ? data.claimDay.trim() : "";
-    const dayKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDay)
-      ? rawDay
-      : `day_${Math.floor(Math.max(0, state.elapsedSeconds) / 86400)}`;
+    const dayKey = new Date(receivedAtMs).toISOString().slice(0, 10);
 
-    if (state.lastDailyClaimDayByPlayer[playerId] === dayKey) {
+    if ((state.lastDailyClaimDayByPlayer[playerId] || "") >= dayKey) {
       return { status: "rejected", code: "DAILY_ALREADY_CLAIMED" };
     }
 
@@ -195,14 +195,6 @@ export function applyEconomyTargetAction(
     state.lastDailyClaimDayByPlayer[playerId] = dayKey;
     state.totalTokensIssued = (state.totalTokensIssued || 0) + DAILY_FREE_COINS;
     state.totalRefillsCount = (state.totalRefillsCount || 0) + 1;
-    persistRoomWalletsToDurableStore(state, [playerId]);
-    broadcasts.push({
-      type: "player:coins_refilled",
-      playerId,
-      amount: DAILY_FREE_COINS,
-      kind: "daily_free",
-      claimDay: dayKey,
-    });
     return { status: "applied" };
   }
 
@@ -227,6 +219,9 @@ export function applyEconomyTargetAction(
     }
     const toPlayerId = recipientSeat.playerId;
     if (toPlayerId === playerId) return { status: "rejected", code: "CANNOT_TIP_SELF" };
+    if (state.walletLedger?.joinedPlayers?.includes(toPlayerId)) {
+      return { status: "rejected", code: "WALLET_LOADING" };
+    }
 
     const senderWallet = Math.max(0, Math.floor(state.walletCoins[playerId] ?? state.balances[playerId] ?? 0));
     if (senderWallet < amount) return { status: "rejected", code: "INSUFFICIENT_FUNDS" };
@@ -242,7 +237,6 @@ export function applyEconomyTargetAction(
       syncPlayerRegularBalanceAcrossTables(state, toPlayerId, recipientWallet + amount);
     }
 
-    persistRoomWalletsToDurableStore(state, toPlayerId.startsWith("bot_") ? [playerId] : [playerId, toPlayerId]);
 
     const fromSeatIdx = target.seats.findIndex((s) => s.playerId === playerId);
     state.tipSeq = (state.tipSeq || 0) + 1;

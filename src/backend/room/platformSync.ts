@@ -1,4 +1,4 @@
-import { PlatformClient, PlatformDataError, type GameDataSchema } from "../serverSdk/core";
+import { PlatformClient } from "../serverSdk/core";
 import type { RoyalBlackjackRoomState } from "./types";
 
 export const randseedPlatformClient = new PlatformClient({
@@ -92,98 +92,6 @@ export async function syncPlatformPlayerProfilesIntoState(
     return mutated;
   } catch {
     platformPlayersBackoffUntilMs = Date.now() + 5000;
-    return false;
-  }
-}
-
-export const PLAYER_STANDINGS_COLLECTION = "playerStandings";
-
-const ROYAL_BLACKJACK_GAME_DATA_SCHEMA_V1: GameDataSchema = {
-  version: 1,
-  fields: {
-    season: "number",
-    netProfit: "number",
-    handsPlayed: "number",
-    handsWon: "number",
-    blackjacks: "number",
-    walletCoins: "number",
-    updatedAtMs: "number",
-  },
-  indexes: ["netProfit", "handsWon", "updatedAtMs"],
-  compoundIndexes: [["season", "netProfit"]],
-};
-
-export const ROYAL_BLACKJACK_GAME_DATA_SCHEMA: GameDataSchema = {
-  version: 2,
-  fields: {
-    season: "number",
-    netProfit: "number",
-    handsPlayed: "number",
-    handsWon: "number",
-    blackjacks: "number",
-    walletCoins: "number",
-    lastDailyClaimDay: "string",
-    updatedAtMs: "number",
-  },
-  indexes: ["netProfit", "handsWon", "updatedAtMs"],
-  compoundIndexes: [["season", "netProfit"]],
-};
-
-export interface BlackjackDurablePlayerStanding {
-  [key: string]: number | string | undefined;
-  season: number;
-  netProfit: number;
-  handsPlayed: number;
-  handsWon: number;
-  blackjacks: number;
-  walletCoins: number;
-  lastDailyClaimDay?: string;
-  updatedAtMs: number;
-}
-
-let gameDataSchemaRegistered = false;
-let gameDataDisabled = false;
-let gameDataSupportsDailyClaimField = true;
-
-export function isGameDataDisabled(): boolean {
-  return gameDataDisabled;
-}
-
-export function doesGameDataSupportDailyClaimField(): boolean {
-  return gameDataSupportsDailyClaimField;
-}
-
-export async function ensureBlackjackGameDataSchema(): Promise<boolean> {
-  if (gameDataDisabled) return false;
-  if (gameDataSchemaRegistered) return true;
-  try {
-    await randseedPlatformClient.data.registerSchema(
-      PLAYER_STANDINGS_COLLECTION,
-      ROYAL_BLACKJACK_GAME_DATA_SCHEMA
-    );
-    gameDataSupportsDailyClaimField = true;
-    gameDataSchemaRegistered = true;
-    return true;
-  } catch (err) {
-    if (err instanceof PlatformDataError && !err.retryable && err.code !== "GAME_DATA_DISABLED") {
-      try {
-        await randseedPlatformClient.data.registerSchema(
-          PLAYER_STANDINGS_COLLECTION,
-          ROYAL_BLACKJACK_GAME_DATA_SCHEMA_V1
-        );
-        gameDataSupportsDailyClaimField = false;
-        gameDataSchemaRegistered = true;
-        return true;
-      } catch (v1Err) {
-        if (v1Err instanceof PlatformDataError && !v1Err.retryable) {
-          gameDataDisabled = true;
-        }
-        return false;
-      }
-    }
-    if (err instanceof PlatformDataError && !err.retryable) {
-      gameDataDisabled = true;
-    }
     return false;
   }
 }

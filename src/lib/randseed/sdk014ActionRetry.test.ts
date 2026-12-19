@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { RoomClientError, type JsonValue, type RoomActionReceipt, type RoomSnapshot } from "@randseed/game-sdk";
 import { executeConfirmedRoomAction, type ConfirmedActionContext } from "./roomClientActions";
+import { createRoomActionReconciler } from "./roomActionReconciliation";
 
 function makeSnapshot(tick: number, state: Record<string, JsonValue>): RoomSnapshot {
   return {
@@ -21,8 +22,10 @@ function createHarness(
   onSendAction: (
     data: JsonValue,
     attempt: number,
-    setSnapshot: (next: RoomSnapshot) => void
-  ) => Promise<RoomActionReceipt>
+    setSnapshot: (next: RoomSnapshot) => void,
+    actionId: string,
+  ) => Promise<RoomActionReceipt>,
+  storage?: Pick<Storage, "getItem" | "setItem">,
 ) {
   let snapshot = initialSnapshot;
   let attempts = 0;
@@ -38,11 +41,11 @@ function createHarness(
     get snapshot() {
       return snapshot;
     },
-    async sendAction(data: JsonValue): Promise<RoomActionReceipt> {
+    async sendAction(data: JsonValue, actionId: string): Promise<RoomActionReceipt> {
       attempts += 1;
       return onSendAction(data, attempts, (next) => {
         snapshot = next;
-      });
+      }, actionId);
     },
     async readyForNextMatch() {
       return { ready: true as const, readyCount: 1, totalCount: 1, allReady: true };
@@ -50,6 +53,7 @@ function createHarness(
   };
 
   const ctx: ConfirmedActionContext = {
+    actionReconciler: createRoomActionReconciler(storage),
     getRoomClient: () => client as any,
     getLatestSnapshot: () => snapshot,
     getLocalSimHost: () => null,
@@ -72,14 +76,14 @@ test("SDK 0.14.0 stale_tick 409 retries up to TWICE (3 total attempts) with fres
   });
 
   // Two stale_tick conflicts -> 2nd retry (3rd attempt) succeeds with synchronously generated guard
-  const successOnSecondRetry = createHarness(makeSnapshot(10, makeState()), async (data, attempt, setSnap) => {
+  const successOnSecondRetry = createHarness(makeSnapshot(10, makeState()), async (data, attempt, setSnap, actionId) => {
     assert.equal((data as Record<string, unknown>).actionGuard, expectedGuard);
     if (attempt <= 2) {
       setSnap(makeSnapshot(10 + attempt, makeState()));
       throw new RoomClientError("ROOM_CONFLICT", "Stale tick", 409, undefined, undefined, "stale_tick");
     }
     return {
-      actionId: `act_${attempt}`,
+      actionId,
       playerId: "p_human",
       expectedTick: 12,
       committedTick: 13,
@@ -129,14 +133,14 @@ test("SDK 0.14.0 regenerates a NEW actionGuard on stale_tick when settled flips 
   };
 
   const seenGuards: string[] = [];
-  const harness = createHarness(makeSnapshot(20, settledState), async (data, attempt, setSnap) => {
+  const harness = createHarness(makeSnapshot(20, settledState), async (data, attempt, setSnap, actionId) => {
     seenGuards.push(String((data as Record<string, unknown>).actionGuard || ""));
     if (attempt === 1) {
       setSnap(makeSnapshot(21, bettingState));
       throw new RoomClientError("ROOM_CONFLICT", "Stale tick", 409, undefined, undefined, "stale_tick");
     }
     return {
-      actionId: `deal_${attempt}`,
+      actionId,
       playerId: "p_human",
       expectedTick: 21,
       committedTick: 22,
@@ -271,8 +275,8 @@ test("SDK 0.14.0 confirms strictly by receipt and never auto-retries ordinary 40
   assert.equal(res2.code, "ACTION_RECEIPT_TIMEOUT");
   assert.equal(timeoutHarness.getAttempts(), 1);
 
-  const unresolvedHarness = createHarness(makeSnapshot(60, baseState), async () => ({
-    actionId: "act_unres",
+  const unresolvedHarness = createHarness(makeSnapshot(60, baseState), async (_data, _attempt, _setSnapshot, actionId) => ({
+    actionId,
     playerId: "p_human",
     expectedTick: 60,
     committedTick: 60,
@@ -287,4 +291,46 @@ test("SDK 0.14.0 confirms strictly by receipt and never auto-retries ordinary 40
   assert.equal(res3.ok, false);
   assert.equal(res3.code, "ACTION_UNRESOLVED");
   assert.equal(unresolvedHarness.getAttempts(), 1);
+});
+
+test("a late recipient outcome remains available after reload and prevents a second submission", async () => {
+  let saved: string | null = null;
+  const storage = {
+    getItem: () => saved,
+    setItem: (_key: string, value: string) => { saved = value; },
+  };
+  const action = { action: "join_seat", tableId: "table_1", seatIndex: 1 };
+  const state = {
+    mode: "regular", phase: "betting", roundsPlayed: 0,
+    seats: [{ playerId: "p_other" }, { playerId: null }],
+  };
+  let actionId: string;
+  const original = createHarness(makeSnapshot(10, state), async (_data, _attempt, _setSnapshot, id) => {
+    actionId = id;
+    throw new RoomClientError("ACTION_RECEIPT_TIMEOUT", "Timed out", 0);
+  }, storage);
+  assert.equal((await executeConfirmedRoomAction(original.ctx, action)).code, "ACTION_RECEIPT_TIMEOUT");
+  assert.equal(original.getAttempts(), 1);
+  assert.ok(actionId);
+
+  const wrongSeat = makeSnapshot(11, {
+    ...state,
+    recentClientActionOutcomes: { p_other: [{ reqId: actionId, status: "applied" }] },
+  });
+  wrongSeat.actionReceipts = [{
+    actionId, playerId: "p_other", expectedTick: 10, committedTick: 11, status: "applied",
+  }];
+  const incorrect = createHarness(wrongSeat, async () => assert.fail("Original action is unresolved"), storage);
+  assert.equal((await executeConfirmedRoomAction(incorrect.ctx, action)).code, "ACTION_UNRESOLVED");
+
+  const ownView = makeSnapshot(12, {
+    ...state,
+    seats: [{ playerId: "p_other" }, { playerId: "p_human" }],
+    self: { playerId: "p_human", privateState: {
+      playerId: "p_human", recentActionOutcomes: [{ reqId: actionId, status: "applied" }],
+    } },
+  });
+  const afterReload = createHarness(ownView, async () => assert.fail("Original action was already applied"), storage);
+  assert.equal((await executeConfirmedRoomAction(afterReload.ctx, action)).code, "PRIOR_ACTION_CONFIRMED");
+  assert.equal(afterReload.getAttempts(), 0);
 });

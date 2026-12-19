@@ -81,6 +81,20 @@ export function formatActionRejectionCode(code?: string): string {
       return "Insurance is not available on this hand.";
     case "DAILY_ALREADY_CLAIMED":
       return "Today's free 1,000 Coins have already been claimed. Come back tomorrow!";
+    case "DAILY_CLAIM_TIME_UNAVAILABLE":
+      return "Daily Coins are unavailable in this room.";
+    case "PURCHASE_UNAVAILABLE":
+      return "Game Coins purchases are unavailable.";
+    case "WALLET_IN_USE":
+      return "Your Coins are reserved for play in another room.";
+    case "WALLET_CHANGED":
+      return "Your wallet changed while this action was pending. Check the updated balance and try again.";
+    case "WALLET_LOADING":
+      return "Wait for your wallet to finish loading before trying again.";
+    case "WALLET_SETTLEMENT_REQUIRED":
+      return "Settle the table's chips and host funds before making this change.";
+    case "WALLET_BATCH_TOO_LARGE":
+      return "Too many Coin changes were requested at once. Try again.";
     case "REFILL_NOT_ELIGIBLE":
       return "Daily free 1,000 Coins can only be claimed once per day.";
     case "CANNOT_TIP_SELF":

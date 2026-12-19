@@ -1,5 +1,6 @@
 import type { JsonValue } from "@randseed/game-sdk";
 import { useGameStore, type PlayingCard, type Table } from "@/store/gameStore";
+import { isPublicHoldemHand } from "@/backend/room/handVisibility";
 
 export function encodeCardCompact(card: PlayingCard): string {
   if (!card || card.isHidden) return "??";
@@ -133,6 +134,7 @@ export function buildRoyalBlackjackAgentObservation(): {
   const myHands: JsonValue[] = [];
 
   const publicSeats: JsonValue[] = table.seats.map((seat, idx) => {
+    const showHand = isPublicHoldemHand(table.holdem, seat.hand?.folded);
     if (seat.userId === playerId) {
       mySeatIndices.push(idx);
       if (seat.hand) {
@@ -157,8 +159,8 @@ export function buildRoyalBlackjackAgentObservation(): {
       waitingNextRound: table.status === "playing" && seat.userId !== null && !seat.hand,
       hand: seat.hand
         ? {
-            cards: seat.hand.cards.map(encodeCardCompact),
-            score: seat.hand.score,
+            cards: seat.hand.cards.map((card) => showHand ? encodeCardCompact(card) : "??"),
+            score: showHand ? seat.hand.score : 0,
             bet: hideSecretBets ? 0 : seat.hand.bet,
             status: seat.hand.status,
           }

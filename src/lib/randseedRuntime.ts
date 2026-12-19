@@ -55,6 +55,7 @@ export {
 
 export {
   initRandseedRuntime,
+  markRandseedGameReady,
   requestRandseedFullscreen,
   reportRandseedLoadingProgress,
   fetchRandseedOwnerReportPage,

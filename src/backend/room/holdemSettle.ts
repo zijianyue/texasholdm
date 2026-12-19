@@ -19,6 +19,7 @@ import {
   buildSettlementUnit,
   resolveTournamentPostRound,
 } from "./settlementEnvelope";
+import { isPublicHoldemHand } from "./handVisibility";
 import {
   settleAndClosePrivateRegularTable,
   syncPlayerRegularBalanceAcrossTables,
@@ -145,6 +146,7 @@ export function runDealerAndSettle(
     }
 
     winnings[pid] = (winnings[pid] || 0) + totalPayout;
+    const cardsRevealed = isPublicHoldemHand(holdem, h.folded);
     seatResults.push({
       seatIndex: seat.seatIndex,
       originalSeatIndex: seat.seatIndex,
@@ -167,8 +169,8 @@ export function runDealerAndSettle(
       win: totalPayout,
       net: netDelta,
       action: h.status,
-      score: h.score,
-      handRankLabel: h.handRankLabel,
+      cardsRevealed,
+      ...(cardsRevealed ? { score: h.score, handRankLabel: h.handRankLabel } : {}),
     });
 
     if (!isBot) {
@@ -257,7 +259,7 @@ export function runDealerAndSettle(
   if (isSubTable(target)) {
     if (target.status === "closing") {
       if (isPrivateBankrollRegularTable(target)) {
-        settleAndClosePrivateRegularTable(rootState, target, broadcasts, "table_closed");
+        settleAndClosePrivateRegularTable(rootState, target, "table_closed");
       } else {
         if (target.houseId !== "system" && target.liquidity > 0) {
           const unbackedBase = Math.max(0, target.initialLiquidity - (target.stakedFromWallet || 0));
@@ -290,10 +292,7 @@ export function runDealerAndSettle(
   broadcasts.push({
     type: "round:settled",
     tableId: getTargetTableId(target),
-    dealerScore: dScore,
-    balances: target.balances,
-    walletCoins: rootState.walletCoins,
-    settlementUnit: target.lastSettlementUnit,
-    lastRoundSummary: target.lastRoundSummary,
+    roundId: summaryObj.roundId,
+    pot: dScore,
   });
 }

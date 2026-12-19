@@ -18,11 +18,8 @@ import type {
 } from "../serverSdk/core";
 import { ALL_GUARDED_HUMAN_ACTIONS, normalizeActionResultCode } from "./actionGuard";
 import { buildCompactServerAgentPlayerViewProjection } from "./agentView";
-import {
-  loadDurablePlayerWallet,
-  persistRoomWalletsToDurableStore,
-  syncPlatformPlayerProfilesIntoState,
-} from "./durableLedger";
+import { syncPlatformPlayerProfilesIntoState } from "./platformSync";
+import { projectArchivedRounds } from "../platform/projections";
 import { prepareNextBettingPhaseIfSettled } from "./holdemHelpers";
 import { dealInitialCards } from "./holdemRound";
 import {
@@ -51,12 +48,29 @@ import {
   resolveConfiguredOwnerPlayerIds,
   resolveRoomMaxPlayers,
   resolveTableTarget,
-  sanitizeDailyClaimDay,
   sanitizeJson,
   type BlackjackHostCommand,
   type BlackjackPlayerInput,
   type RoyalBlackjackRoomState,
 } from "./types";
+
+function applyHostCommand(
+  state: RoyalBlackjackRoomState,
+  cmd: GameCommand<BlackjackHostCommand>,
+  broadcasts: unknown[],
+) {
+  const target = resolveTableTarget(state, cmd.data?.tableId);
+  if (cmd.type === "close_table" || cmd.data?.action === "close_table") {
+    if (target && isSubTable(target)) target.status = "closed";
+    else state.forceClose = true;
+  } else if ((cmd.type === "force_deal" || cmd.data?.action === "force_deal") && target) {
+    prepareNextBettingPhaseIfSettled(state, target);
+    if (target.phase === "betting") dealInitialCards(state, target, broadcasts);
+  } else if (cmd.type === "update_stakes" && cmd.data?.action === "update_stakes" && target) {
+    target.minBet = Math.max(1, Number(cmd.data.minBet) || target.minBet);
+    target.maxBet = Math.max(target.minBet, Number(cmd.data.maxBet) || target.maxBet);
+  }
+}
 
 export const royalBlackjackGameServer: GameServer<
   RoyalBlackjackRoomState,
@@ -67,7 +81,7 @@ export const royalBlackjackGameServer: GameServer<
 
   manifest(): GameManifest {
     return {
-      title: "Royal BlackJack",
+      title: "Royal Hold'em",
       version: "1.2.0",
       minPlayers: 1,
       maxPlayers: resolveRoomMaxPlayers(),
@@ -163,26 +177,17 @@ export const royalBlackjackGameServer: GameServer<
       prevSettlementIdByTable.set(tid, ct.lastSettlementUnit?.settlementUnitId || "");
     }
 
-    if (ctx.commands && ctx.commands.length > 0) {
-      for (const cmd of ctx.commands) {
-        const target = resolveTableTarget(state, cmd.data?.tableId);
-        if (cmd.data?.action === "close_table") {
-          if (target && isSubTable(target)) target.status = "closed";
-          else state.forceClose = true;
-        } else if (cmd.data?.action === "force_deal" && target) {
-          prepareNextBettingPhaseIfSettled(state, target);
-          if (target.phase === "betting") dealInitialCards(state, target, broadcasts);
-        }
-      }
-    }
+    for (const cmd of ctx.commands ?? []) applyHostCommand(state, cmd, broadcasts);
 
     for (const input of ctx.inputs) {
       const rawData =
         input.data && typeof input.data === "object" && !Array.isArray(input.data)
           ? (input.data as unknown as Record<string, unknown>)
           : null;
-      const clientReqId =
-        rawData && typeof rawData.clientReqId === "string" ? rawData.clientReqId.trim().slice(0, 96) : "";
+      const clientReqId = input.actionId ||
+        (!state.walletLedger && rawData && typeof rawData.clientReqId === "string"
+          ? rawData.clientReqId.trim().slice(0, 96)
+          : "");
       const playerHistory = state.recentClientActionOutcomes[input.playerId] || [];
       const duplicateOutcome = clientReqId ? playerHistory.find((e) => e.reqId === clientReqId) : undefined;
 
@@ -196,7 +201,8 @@ export const royalBlackjackGameServer: GameServer<
             input.playerId,
             input.data,
             broadcasts,
-            isServerAgent
+            isServerAgent,
+            input.timestamp
           );
       const rawOutcomeCode = "code" in outcome && outcome.code ? outcome.code : undefined;
       const outcomeCode = normalizeActionResultCode(rawOutcomeCode);
@@ -207,7 +213,7 @@ export const royalBlackjackGameServer: GameServer<
           { reqId: clientReqId, status: outcome.status, ...(outcomeCode ? { code: outcomeCode } : {}) },
         ];
         state.recentClientActionOutcomes[input.playerId] =
-          nextHistory.length > 8 ? nextHistory.slice(nextHistory.length - 8) : nextHistory;
+          nextHistory.slice(-32);
       }
 
       if (typeof input.actionId === "string" && input.actionId.trim().length > 0) {
@@ -236,7 +242,6 @@ export const royalBlackjackGameServer: GameServer<
     }
 
     if (players !== undefined) state.players = [...players];
-    persistRoomWalletsToDurableStore(state);
     state.viewRev = (state.viewRev || 0) + 1;
     const sanitizedState = sanitizeJson(state);
     return {
@@ -277,29 +282,13 @@ export const royalBlackjackGameServer: GameServer<
     if (!state.lastDailyClaimDayByPlayer) state.lastDailyClaimDayByPlayer = {};
 
     if (typeof state.walletCoins[playerId] !== "number") {
-      const loaded = await loadDurablePlayerWallet(playerId, state.matchId);
-      state.walletCoins[playerId] = loaded.walletCoins;
-      state.durableWalletLoadedByPlayer[playerId] = loaded.found;
-      if (loaded.lastDailyClaimDay) {
-        const curDay = sanitizeDailyClaimDay(state.lastDailyClaimDayByPlayer[playerId]);
-        if (!curDay || loaded.lastDailyClaimDay > curDay) {
-          state.lastDailyClaimDayByPlayer[playerId] = loaded.lastDailyClaimDay;
-        }
-      }
-      if (!loaded.found) state.totalTokensIssued = (state.totalTokensIssued || 0) + DEFAULT_GAME_COINS;
-      syncPlayerRegularBalanceAcrossTables(state, playerId, state.walletCoins[playerId]);
-    } else {
-      state.durableWalletLoadedByPlayer[playerId] = true;
-      if (!state.lastDailyClaimDayByPlayer[playerId]) {
-        const loaded = await loadDurablePlayerWallet(playerId, state.matchId);
-        if (loaded.lastDailyClaimDay) state.lastDailyClaimDayByPlayer[playerId] = loaded.lastDailyClaimDay;
-      }
-      if (state.mode === "regular" && typeof state.balances[playerId] !== "number") {
-        state.balances[playerId] = state.walletCoins[playerId];
-      }
+      state.durableWalletLoadedByPlayer[playerId] = false;
+      state.totalTokensIssued = (state.totalTokensIssued || 0) + DEFAULT_GAME_COINS;
+      syncPlayerRegularBalanceAcrossTables(state, playerId, DEFAULT_GAME_COINS);
+    } else if (state.mode === "regular" && typeof state.balances[playerId] !== "number") {
+      state.balances[playerId] = state.walletCoins[playerId];
     }
 
-    persistRoomWalletsToDurableStore(state, [playerId]);
     state.viewRev = (state.viewRev || 0) + 1;
     const sanitizedState = sanitizeJson(state);
     return {
@@ -324,8 +313,7 @@ export const royalBlackjackGameServer: GameServer<
     if (state.disconnectedAtElapsedSec[playerId] === undefined) {
       state.disconnectedAtElapsedSec[playerId] = state.elapsedSeconds;
     }
-    reconcileOnlineRoomTables(state);
-    persistRoomWalletsToDurableStore(state, [playerId]);
+    if (!state.walletLedger) reconcileOnlineRoomTables(state);
     state.viewRev = (state.viewRev || 0) + 1;
     const sanitizedState = sanitizeJson(state);
     return {
@@ -369,13 +357,11 @@ export const royalBlackjackGameServer: GameServer<
         over: true,
         summary: {
           ...(winnerPlayerId ? { winnerPlayerId } : {}),
-          scores: state.balances,
           durationSeconds: state.elapsedSeconds,
           customMetrics: {
             roundsPlayed: state.roundsPlayed,
             ...(typeof state.randomSeedIndex === "number" ? { randomSeedIndex: state.randomSeedIndex } : {}),
-            settlementUnit: state.lastSettlementUnit,
-            settledRounds,
+            settledRounds: projectArchivedRounds(settledRounds),
             tournamentResults,
           },
         },
@@ -393,18 +379,7 @@ export const royalBlackjackGameServer: GameServer<
     const state: RoyalBlackjackRoomState = structuredClone(prevState);
     if (players !== undefined) state.players = [...players];
     const broadcasts: unknown[] = [];
-    const target = resolveTableTarget(state, cmd.data?.tableId);
-
-    if (cmd.type === "close_table" || cmd.data?.action === "close_table") {
-      if (target && isSubTable(target)) target.status = "closed";
-      else state.forceClose = true;
-    } else if ((cmd.type === "force_deal" || cmd.data?.action === "force_deal") && target) {
-      prepareNextBettingPhaseIfSettled(state, target);
-      if (target.phase === "betting") dealInitialCards(state, target, broadcasts);
-    } else if (cmd.type === "update_stakes" && cmd.data?.action === "update_stakes" && target) {
-      target.minBet = Math.max(1, Number(cmd.data.minBet) || target.minBet);
-      target.maxBet = Math.max(target.minBet, Number(cmd.data.maxBet) || target.maxBet);
-    }
+    applyHostCommand(state, cmd, broadcasts);
 
     state.viewRev = (state.viewRev || 0) + 1;
     const sanitizedState = sanitizeJson(state);

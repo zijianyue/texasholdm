@@ -7,19 +7,24 @@ import {
 } from "@randseed/game-sdk";
 import { isPreviewSandboxAllowed } from "./env";
 import { formatActionRejectionCode, formatRoomErrorMessage } from "./errorFormat";
+import { createRoomActionReconciler, roomActionScope } from "./roomActionReconciliation";
 import {
   attachFreshActionGuardFromSnapshot,
   isIntentStillValidOnNewerSnapshot,
 } from "./staleTickGuard";
 
 /**
- * Only when @randseed/game-sdk 0.14.0 explicitly confirms a pre-enqueue
+ * Only when the SDK explicitly confirms a pre-enqueue
  * 409 ROOM_CONFLICT with inputConflict === "stale_tick" (not enqueued),
  * and the synced newer snapshot confirms the exact same player intent,
  * may the client automatically resubmit at most TWICE with a freshly
  * generated actionGuard from the latest snapshot.
  */
 const MAX_STALE_TICK_RETRIES = 2;
+const LOCAL_INPUT_REJECTIONS = new Set([
+  "NOT_CONNECTED", "INPUT_PENDING", "INVALID_INPUT", "INVALID_ACTION_ID",
+]);
+const PENDING_MESSAGE = "The previous action is awaiting confirmation. Check its result before retrying.";
 
 export interface LocalSimActionHost {
   sendAction(action: Record<string, JsonValue>): Promise<{ ok: boolean; code?: string; error?: string }>;
@@ -32,6 +37,7 @@ export interface ConfirmedActionContext {
   getRoomStatus: () => RoomConnectionStatus;
   getRoomError: () => string | null;
   activateLocalSimFallback: () => Promise<unknown>;
+  actionReconciler: ReturnType<typeof createRoomActionReconciler>;
 }
 
 export function isSnapshotGameOver(snapshot?: RoomSnapshot): boolean {
@@ -159,47 +165,65 @@ export async function executeConfirmedRoomAction(
 
       const submittedSnap = activeClient.snapshot ?? ctx.getLatestSnapshot();
       const submittedTick = submittedSnap?.tick ?? -1;
-      const activePlayerId = activeClient.allocation?.playerId ?? pinnedPlayerId;
+      const allocation = activeClient.allocation;
+      if (!submittedSnap || !allocation) {
+        return { ok: false, code: "NOT_CONNECTED", error: "Waiting for the current room state." };
+      }
+      const activePlayerId = allocation.playerId;
 
-      // Synchronously compute fresh actionGuard from the latest SDK snapshot at send instant.
-      const guarded = attachFreshActionGuardFromSnapshot(submittedSnap, activePlayerId, action);
-      if (!guarded.ok) {
-        const failCode = "code" in guarded ? guarded.code : "ACTION_PRECONDITION_FAILED";
-        return {
-          ok: false,
-          code: failCode,
-          error: formatActionRejectionCode(failCode),
-        };
+      const key = roomActionScope(allocation, submittedSnap, action);
+      const previous = ctx.actionReconciler.check(key, allocation, submittedSnap);
+      if (previous === "pending") {
+        return { ok: false, code: "ACTION_UNRESOLVED", error: PENDING_MESSAGE };
+      }
+      if (previous) {
+        ctx.actionReconciler.finish(key);
+        return previous.status === "applied"
+          ? { ok: false, code: "PRIOR_ACTION_CONFIRMED", error: "Your previous action was confirmed. Review the updated game before starting a new action." }
+          : { ok: false, code: previous.code, error: formatActionRejectionCode(previous.code) };
       }
 
+      // Compute the guard from the current snapshot after resolving any earlier intent.
+      const guarded = attachFreshActionGuardFromSnapshot(submittedSnap, activePlayerId, action);
+      if (guarded.ok === false) {
+        return { ok: false, code: guarded.code, error: formatActionRejectionCode(guarded.code) };
+      }
+
+      const actionId = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, "0")).join("");
+      if (!ctx.actionReconciler.begin(key, actionId, allocation, submittedSnap.matchId)) {
+        return { ok: false, code: "ACTION_UNRESOLVED", error: PENDING_MESSAGE };
+      }
       try {
-        // Always delegate expectedTick + actionId to RoomClient.sendAction() using the SDK's active snapshot.
-        // HTTP 202 is only enqueued; only receipt.status === "applied" confirms execution.
-        const receipt = await activeClient.sendAction(guarded.payload);
+        const receipt = await activeClient.sendAction(guarded.payload, actionId);
+        if (receipt.actionId !== actionId || receipt.playerId !== activePlayerId ||
+            (receipt.status !== "applied" && receipt.status !== "rejected")) {
+          return { ok: false, code: "ACTION_UNRESOLVED", error: PENDING_MESSAGE };
+        }
+        ctx.actionReconciler.finish(key);
         if (receipt.status === "applied") {
           return { ok: true };
         }
-        const rejectionCode =
-          receipt.code || (receipt.status === "unresolved" ? "ACTION_UNRESOLVED" : undefined);
         return {
           ok: false,
-          code: rejectionCode,
-          error: formatActionRejectionCode(rejectionCode),
+          code: receipt.code,
+          error: formatActionRejectionCode(receipt.code),
         };
       } catch (err: unknown) {
-        // Only auto-resubmit (up to MAX_STALE_TICK_RETRIES = 2) when SDK 0.14.0 explicitly confirms
-        // a pre-enqueue stale_tick 409. Ordinary 409, timeouts, or indeterminate receipts NEVER retry.
+        const errorCode = err instanceof RoomClientError ? err.code : undefined;
         const isStaleTickConflict =
           err instanceof RoomClientError &&
           err.status === 409 &&
           err.code === "ROOM_CONFLICT" &&
           err.inputConflict === "stale_tick";
+        const definitive = isStaleTickConflict || (errorCode !== undefined && LOCAL_INPUT_REJECTIONS.has(errorCode));
+        if (definitive) ctx.actionReconciler.finish(key);
 
         if (!isStaleTickConflict || attempt >= MAX_STALE_TICK_RETRIES) {
           return {
             ok: false,
-            code: err instanceof RoomClientError ? err.code : undefined,
-            error: formatRoomErrorMessage(err, "Failed to send action to the room server."),
+            code: errorCode ?? "ACTION_UNRESOLVED",
+            error: definitive ? formatRoomErrorMessage(err, "Failed to send action to the room server.") : PENDING_MESSAGE,
           };
         }
 

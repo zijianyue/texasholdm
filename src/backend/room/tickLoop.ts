@@ -244,7 +244,7 @@ export function processRoomTickTimeoutsAndBots(
           seat.hand = null;
           delete seat.seatedAtElapsedSec;
           if (isSubTable(target) && isPrivateBankrollRegularTable(target)) {
-            settleAndCashOutPrivatePlayer(state, target, evictedPid, broadcasts, "timeout");
+            settleAndCashOutPrivatePlayer(state, target, evictedPid, "timeout");
           }
           removedUnreadySeat = true;
           broadcasts.push({
@@ -327,7 +327,7 @@ export function processExpiredDisconnectedPlayers(
             }
           }
           if (isPriv) {
-            settleAndCashOutPrivatePlayer(state, ct, pid, broadcasts, "disconnect_timeout");
+            settleAndCashOutPrivatePlayer(state, ct, pid, "disconnect_timeout");
           }
         }
       }

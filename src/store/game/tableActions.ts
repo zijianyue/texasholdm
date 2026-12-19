@@ -303,13 +303,8 @@ export function createTableActions(set: SetFn, get: GetFn) {
 
     refillGameCoins: async (tableId?: string): Promise<ActionOutcome> => {
       const targetTableId = tableId || get().activeTableId || Object.keys(get().tables)[0];
-      const now = new Date();
-      const claimDay = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-        now.getDate()
-      ).padStart(2, '0')}`;
       const res = await dispatchConfirmedOnlineAction({
         action: 'claim_refill',
-        claimDay,
         ...(targetTableId ? { tableId: targetTableId } : {}),
       });
       if (!res.ok && res.code === 'DAILY_ALREADY_CLAIMED') {
@@ -339,9 +334,6 @@ export function createTableActions(set: SetFn, get: GetFn) {
       }
       return res;
     },
-
-    buyGameCoins: async (usdAmount: number) =>
-      dispatchConfirmedOnlineAction({ action: 'buy_coins', usdAmount }),
 
     placeBet: async (
       tableId: string,
