@@ -1,4 +1,4 @@
-# randseed-workflow-version: 18
+# randseed-workflow-version: 19
 name: Deploy to RandSeed Sandbox
 
 on:
@@ -109,6 +109,17 @@ jobs:
           const runtimeTier = (config.runtime && (config.runtime.spec || config.runtime.tier)) || 'lite';
           const inactivityTimeout = (config.runtime && (config.runtime.inactivityTimeoutSeconds || (config.runtime.inactivity_timeout_ms ? Math.round(config.runtime.inactivity_timeout_ms / 1000) : 300))) || 300;
           const enableInternet = Boolean(config.runtime && (config.runtime.enableInternet || config.runtime.enable_internet));
+          const room = config.room;
+          if (room !== undefined && (!room || typeof room !== 'object' || Array.isArray(room)
+            || Object.keys(room).some(key => key !== 'allocationPolicy'))) {
+            console.error('randseed.fullstack.json room must be an object with an optional allocationPolicy');
+            process.exit(1);
+          }
+          const allocationPolicy = room?.allocationPolicy === undefined ? 'open' : room.allocationPolicy;
+          if (allocationPolicy !== 'open' && allocationPolicy !== 'matchmaking') {
+            console.error('randseed.fullstack.json room.allocationPolicy must be open or matchmaking');
+            process.exit(1);
+          }
 
           // Validate that configured paths stay within the repository
           if (frontendBuildDir.includes('..') || path.isAbsolute(frontendBuildDir)) {
@@ -146,6 +157,7 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `runtime_tier=${runtimeTier}\n`);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `inactivity_timeout=${inactivityTimeout}\n`);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `enable_internet=${enableInternet}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `room_allocation_policy=${allocationPolicy}\n`);
           NODE
 
       # Step 4: Set up Node.js
@@ -745,7 +757,47 @@ jobs:
             exit 1
           fi
 
-      # Step 10: Create a hash manifest for frontend build artifacts
+      # Step 10: Check browser file sizes, then create the hash manifest
+      - name: Check per-file browser asset limits
+        id: browser_asset_limits
+        env:
+          BUILD_DIR: ${{ steps.detect_mode.outputs.frontend_build_dir }}
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const root = path.resolve(process.env.BUILD_DIR);
+          const maxScannedBytes = 16 * 1024 * 1024;
+          const scannedExtensions = ['html', 'htm', 'js', 'mjs', 'cjs'];
+          function check(directory) {
+            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+              const fullPath = path.join(directory, entry.name);
+              if (entry.isDirectory()) {
+                check(fullPath);
+              } else if (entry.isFile()) {
+                const relativePath = path.relative(root, fullPath).split(path.sep).join('/');
+                const extension = relativePath.split('.').at(-1).toLowerCase();
+                if (!scannedExtensions.includes(extension)) continue;
+                const size = fs.statSync(fullPath).size;
+                if (size <= maxScannedBytes) continue;
+                const fix = extension === 'html' || extension === 'htm'
+                  ? 'Move inline scripts and embedded assets into separate files.'
+                  : 'Enable code splitting in your build or move embedded assets into separate files.';
+                const message = `${relativePath} is ${size} bytes. HTML and JavaScript files must be 16 MiB (16,777,216 bytes) or smaller. ${fix} Rebuild and start a new deployment.`;
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `failure_payload=${JSON.stringify({ error_code: 'STATIC_FILE_TOO_LARGE', path: relativePath, size })}\n`);
+                console.error(`::error::${message.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A')}`);
+                process.exit(1);
+              }
+            }
+          }
+          if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+            console.error(`Build directory does not exist: ${root}. Build the browser export or correct the configured build directory, then deploy again.`);
+            process.exit(1);
+          }
+          check(root);
+          console.log('The 16 MiB per-file limit applies only to .html, .htm, .js, .mjs, and .cjs. Other allowed browser assets, including .data, .wasm, .json, .css, images, fonts, audio, and video, still count toward the 128 MiB and 3,000-file package limits.');
+          NODE
+
       - name: Create manifest
         id: create_manifest
         env:
@@ -791,8 +843,8 @@ jobs:
           const fs = require('fs');
           const path = require('path');
           const root = path.resolve(process.env.BUILD_DIR);
-          const maxFiles = 2000;
-          const maxBytes = 100 * 1024 * 1024;
+          const maxFiles = 3000;
+          const maxBytes = 128 * 1024 * 1024;
           const rejectedExtensions = new Set([
             '.bash', '.bat', '.cgi', '.cmd', '.dylib', '.dll', '.exe', '.msi',
             '.php', '.pl', '.ps1', '.py', '.rb', '.sh', '.so', '.toml',
@@ -816,7 +868,7 @@ jobs:
                 files.push(...walk(fullPath, relativePath));
               } else if (entry.isFile()) {
                 const extension = path.extname(entry.name).toLowerCase();
-                if (['.html', '.htm', '.js', '.mjs'].includes(extension)) {
+                if (['.html', '.htm', '.js', '.mjs', '.cjs'].includes(extension)) {
                   const content = fs.readFileSync(fullPath, 'utf8').toLowerCase();
                   const blockedPattern = blockedShellEscapes.find(pattern => content.includes(pattern));
                   if (blockedPattern) {
@@ -832,7 +884,7 @@ jobs:
           const files = walk(root);
           if (!files.some((file) => file.path === 'index.html')) fail(`build directory ${root} does not contain a root index.html`);
           if (files.length === 0) fail('build directory is empty');
-          if (files.length >= maxFiles) fail(`build output contains ${files.length} files; the platform limit is ${maxFiles - 1}`);
+          if (files.length > maxFiles) fail(`build output contains ${files.length} files; the platform limit is ${maxFiles}`);
           const rejected = files.find((file) => rejectedExtensions.has(path.extname(file.path).toLowerCase()));
           if (rejected) fail(`unsupported server-side or native file ${rejected.path}; upload the engine browser/WebGL/WebAssembly export instead`);
           const totalBytes = files.reduce((total, file) => total + file.size, 0);
@@ -1046,7 +1098,7 @@ jobs:
           node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('/tmp/randseed-manifest.json'));fs.writeFileSync('/tmp/randseed-upload-request.json',JSON.stringify({manifest:m}))"
           HTTP_STATUS=$(curl -sS -o /tmp/randseed-session.json -w '%{http_code}' -X POST "$RANDSEED_API_URL/api/deployments/$DEPLOYMENT_ID/upload-session" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data-binary @/tmp/randseed-upload-request.json)
           if [[ "$HTTP_STATUS" -lt 200 || "$HTTP_STATUS" -ge 300 ]]; then
-            node -e "const fs=require('fs');const body=fs.readFileSync('/tmp/randseed-session.json','utf8');let message=body;try { const parsed=JSON.parse(body); message=parsed.code+': '+(parsed.error||parsed.message||body); } catch {} console.error('RandSeed upload session failed ('+process.argv[1]+'): '+message.replace(/\\s+/g,' ').slice(0,1000));process.exit(1)" "$HTTP_STATUS"
+            node -e "const fs=require('fs');const body=fs.readFileSync('/tmp/randseed-session.json','utf8');let message=body;try { const parsed=JSON.parse(body); message=(parsed.code==='STATIC_FILE_TOO_LARGE'?'':parsed.code+': ')+(parsed.error||parsed.message||body); } catch {} console.error('RandSeed upload session failed ('+process.argv[1]+'): '+message.replace(/\\s+/g,' ').slice(0,1000));process.exit(1)" "$HTTP_STATUS"
           fi
           node <<'NODE'
           const fs = require('fs');
@@ -1209,6 +1261,7 @@ jobs:
           BACKEND_ENTRYPOINT: ${{ steps.detect_mode.outputs.backend_entrypoint || '' }}
           BACKEND_PORT: ${{ steps.detect_mode.outputs.backend_port || 8080 }}
           RUNTIME_TIER: ${{ steps.detect_mode.outputs.runtime_tier || 'lite' }}
+          ROOM_ALLOCATION_POLICY: ${{ steps.detect_mode.outputs.room_allocation_policy }}
           INACTIVITY_TIMEOUT: ${{ steps.detect_mode.outputs.inactivity_timeout || 300 }}
           ENABLE_INTERNET: ${{ steps.detect_mode.outputs.enable_internet || 'false' }}
           SDK_REPORT_PATH: /tmp/randseed-sdk-adoption-report.json
@@ -1238,6 +1291,10 @@ jobs:
           }
 
           if (isFullstack) {
+            const allocationPolicy = process.env.ROOM_ALLOCATION_POLICY;
+            if (allocationPolicy !== 'open' && allocationPolicy !== 'matchmaking') {
+              throw new Error('Missing or invalid release room allocation policy');
+            }
             const backendConfig = { port: Number(process.env.BACKEND_PORT) };
             if (process.env.BACKEND_RUNTIME) backendConfig.runtime = process.env.BACKEND_RUNTIME;
             if (process.env.BACKEND_ENTRYPOINT) backendConfig.entrypoint = process.env.BACKEND_ENTRYPOINT;
@@ -1255,6 +1312,7 @@ jobs:
               image_digest: process.env.BACKEND_IMAGE_DIGEST,
               config: {
                 backend: backendConfig,
+                room: { allocationPolicy },
                 runtime: {
                   tier: process.env.RUNTIME_TIER,
                   inactivity_timeout_seconds: Number(process.env.INACTIVITY_TIMEOUT),
@@ -1301,7 +1359,7 @@ jobs:
           echo "::add-mask::$OIDC_TOKEN"
           HTTP_STATUS=$(curl -sS -o /tmp/randseed-complete-response -w '%{http_code}' -X POST "$RANDSEED_API_URL/api/deployments/$DEPLOYMENT_ID/upload-complete" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data-binary @/tmp/randseed-composite-manifest.json)
           if [[ "$HTTP_STATUS" -lt 200 || "$HTTP_STATUS" -ge 300 ]]; then
-            node -e "const fs=require('fs');const body=fs.readFileSync('/tmp/randseed-complete-response','utf8');let message=body;try { const parsed=JSON.parse(body); message=parsed.code+': '+(parsed.error||parsed.message||body); } catch {} console.error('RandSeed deployment completion failed ('+process.argv[1]+'): '+message.replace(/\\s+/g,' ').slice(0,1000));process.exit(1)" "$HTTP_STATUS"
+            node -e "const fs=require('fs');const body=fs.readFileSync('/tmp/randseed-complete-response','utf8');let message=body;try { const parsed=JSON.parse(body); message=(parsed.code==='STATIC_FILE_TOO_LARGE'?'':parsed.code+': ')+(parsed.error||parsed.message||body); } catch {} console.error('RandSeed deployment completion failed ('+process.argv[1]+'): '+message.replace(/\\s+/g,' ').slice(0,1000));process.exit(1)" "$HTTP_STATUS"
           fi
 
       - name: Explain asynchronous container readiness
@@ -1315,6 +1373,7 @@ jobs:
           RANDSEED_API_URL: ${{ steps.target_environment.outputs.api_url }}
           OIDC_AUDIENCE: ${{ steps.target_environment.outputs.oidc_audience }}
           DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+          VALIDATION_FAILURE: ${{ steps.browser_asset_limits.outputs.failure_payload }}
         run: |
           set -Eeuo pipefail
           OIDC_TOKEN=$(node --input-type=module <<'NODE'
@@ -1334,7 +1393,11 @@ jobs:
           NODE
           )
           echo "::add-mask::$OIDC_TOKEN"
-          HTTP_STATUS=$(curl -sS -o /tmp/randseed-deployment-failure-response -w '%{http_code}' -X POST "$RANDSEED_API_URL/api/deployments/$DEPLOYMENT_ID/build-failed" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data '{"error_code":"DEPLOYMENT_FAILED"}')
+          FAILURE_PAYLOAD="$VALIDATION_FAILURE"
+          if [[ -z "$FAILURE_PAYLOAD" ]]; then
+            FAILURE_PAYLOAD='{"error_code":"DEPLOYMENT_FAILED"}'
+          fi
+          HTTP_STATUS=$(curl -sS -o /tmp/randseed-deployment-failure-response -w '%{http_code}' -X POST "$RANDSEED_API_URL/api/deployments/$DEPLOYMENT_ID/build-failed" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data-binary "$FAILURE_PAYLOAD")
           if [[ "$HTTP_STATUS" -lt 200 || "$HTTP_STATUS" -ge 300 ]]; then
             echo "RandSeed deployment failure callback failed ($HTTP_STATUS)" >&2
             exit 1
