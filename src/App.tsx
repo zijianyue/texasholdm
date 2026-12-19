@@ -11,12 +11,14 @@ import { AnimatePresence } from 'motion/react';
 import { ConfirmModal } from './components/blackjack/ConfirmModal';
 import { PrivateTablePinGate } from './components/blackjack/PrivateTablePinGate';
 import { PrivateSettlementReceiptBanner } from './components/blackjack/PrivateTableFinanceModals';
-import { initRandseedRuntime, markRandseedGameReady } from './lib/randseedRuntime';
+import { initRandseedRuntime, markRandseedGameReady, sendRandseedRoomActionConfirmed } from './lib/randseedRuntime';
 import { initRandseedAgentBridge, stopRandseedAgentBridge } from './lib/randseedAgentBridge';
 
 function GameLayout() {
   const [showSidebar, setShowSidebar] = useState(false);
   const [closedRedirectMessage, setClosedRedirectMessage] = useState<string | null>(null);
+  const [readbackError, setReadbackError] = useState<string | null>(null);
+  const [readbackPending, setReadbackPending] = useState(false);
   const {
     currentUser,
     login,
@@ -30,6 +32,7 @@ function GameLayout() {
     walletStatus,
     isWalletLoading,
     walletLoadError,
+    sandboxWalletReadback,
     loadWallet,
     isMatchTransitioning,
     verifyTableCode,
@@ -41,6 +44,20 @@ function GameLayout() {
   const navigate = useNavigate();
   const routeState = useLocation();
   const [confirmAction, setConfirmAction] = useState<any>(null);
+
+  const verifyStoredWallet = async () => {
+    setReadbackPending(true);
+    setReadbackError(null);
+    useGameStore.setState({ sandboxWalletReadback: null });
+    try {
+      const result = await sendRandseedRoomActionConfirmed({ action: 'load_wallet', verifyStored: true });
+      if (!result.ok) setReadbackError(result.error || result.code || 'Wallet readback failed.');
+    } catch {
+      setReadbackError('Wallet readback failed.');
+    } finally {
+      setReadbackPending(false);
+    }
+  };
 
   // Private table 4-digit PIN gate modal state
   const [pendingCodeTableId, setPendingCodeTableId] = useState<string | null>(null);
@@ -439,6 +456,17 @@ function GameLayout() {
                 Retry wallet
               </button>
             )}
+          </div>
+        )}
+        {roomStatus === 'connected' && hasReceivedRoomSnapshot && (
+          <div className="flex items-center justify-center gap-3 bg-[#101c34] px-3 py-2 text-sm">
+            <button type="button" onClick={() => void verifyStoredWallet()} disabled={readbackPending}>
+              Verify stored wallet
+            </button>
+            <span role="status">
+              {readbackError || (sandboxWalletReadback &&
+                `Process ${sandboxWalletReadback.processStartedAt}, match ${sandboxWalletReadback.matchMarker}, revision ${sandboxWalletReadback.revision}, ${sandboxWalletReadback.coins} Coins`)}
+            </span>
           </div>
         )}
         <Routes>

@@ -112,6 +112,7 @@ export const useGameStore = create<GameStore>((set, get) => {
     walletStatus: hosted ? 'pending' : 'ready',
     isWalletLoading: false,
     walletLoadError: null,
+    sandboxWalletReadback: null,
     isMatchTransitioning: false,
     isActionPending: false,
     personalArchive: createEmptyPersonalArchive(),
