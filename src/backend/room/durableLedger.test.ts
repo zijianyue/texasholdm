@@ -15,6 +15,7 @@ class WalletData {
   readonly attempts: GameDataWriteRequest<unknown>[] = [];
   readonly schemas = new Map<string, number>();
   disabled = false;
+  scopeUnavailable = false;
   unavailableReads = false;
   failWriteBeforeCommit = false;
   loseResponseAfterCommit = false;
@@ -22,6 +23,7 @@ class WalletData {
 
   async registerSchema(collection: string, schema: { version: number }) {
     if (this.disabled) throw new PlatformDataError(503, "GAME_DATA_DISABLED");
+    if (this.scopeUnavailable) throw new PlatformDataError(503, "GAME_DATA_SCOPE_UNAVAILABLE");
     this.schemas.set(collection, schema.version);
   }
 
@@ -95,6 +97,44 @@ function dealStep(state: RoyalBlackjackRoomState, tick: number) {
     inputs: [playerInput(state, alice, "deal-" + tick, { action: "start_game" })],
   };
 }
+
+test("the runtime probe can initialize and tick without Game Data admission", async () => {
+  const data = new WalletData();
+  const server = createHostedRoomServer(data);
+  data.scopeUnavailable = true;
+  const player = "readiness-0";
+  const matchId = "synthetic-runtime-verification";
+  const result = await server.init({
+    gameId, matchId, matchSeq: 1, players: [player],
+    options: { randomSeed: "ab".repeat(32) },
+  });
+  const state = result.state;
+  assert.equal(result.joinable, false);
+  assert.equal(state.walletCoins[player], 0);
+  assert.deepEqual(state.walletLedger.accounts, {});
+  assert.equal(readRoomPlayerState(result.playerViews[player] as Record<string, unknown>, player, matchId), null);
+
+  const idle = await server.tick({ tick: 1, elapsedSeconds: 0.5, inputs: [] }, state, [player]);
+  assert.equal(idle.joinable, false);
+  assert.equal(idle.state.phase, "betting");
+  const attempted = await server.tick({
+    tick: 2, elapsedSeconds: 1,
+    inputs: [playerInput(idle.state, player, "unscoped-seat", { action: "join_seat", seatIndex: 0 })],
+  }, idle.state, [player]);
+  assert.deepEqual(attempted.actionResults, [
+    { actionId: "unscoped-seat", status: "rejected", code: "WALLET_UNAVAILABLE" },
+  ]);
+  assert.equal(attempted.state.seats[0].playerId, null);
+  assert.equal(data.attempts.length, 0);
+  await assert.rejects(async () => server.onPlayerJoin(bob, idle.state, [player, bob]), {
+    message: "GAME_DATA_SCOPE_UNAVAILABLE",
+  });
+
+  data.scopeUnavailable = false;
+  const admitted = await createRoom(server, "admitted-room");
+  assert.equal(admitted.walletCoins[alice], 1000);
+  assert.equal(admitted.walletLedger.scopeUnavailable, undefined);
+});
 
 test("hosted wallet loading distinguishes legacy, missing, disabled, and deleted records", async () => {
   const data = new WalletData();

@@ -232,6 +232,7 @@ export function buildRoomPlayerViews(
         playerId: pid,
         privateState: {
           ...basePriv,
+          ...(state.walletLedger?.scopeUnavailable ? { walletAvailable: false } : {}),
           recentActionOutcomes: recentOutcomes,
           recentPrivateSettlements: recentSettlements,
         },

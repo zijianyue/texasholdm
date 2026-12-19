@@ -299,6 +299,7 @@ export interface RoyalBlackjackRoomState {
   walletLedger?: {
     revision: number;
     accounts: Record<string, WalletAccount>;
+    scopeUnavailable?: true;
     joinedPlayers?: string[];
     commands?: GameCommand<BlackjackHostCommand>[];
   };

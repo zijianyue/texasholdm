@@ -24,6 +24,7 @@ export function readRoomPlayerState(
       !state.seats.every((seat: unknown) => seat && typeof seat === 'object' && 'seatIndex' in seat) ||
       !['betting', 'playing', 'dealer_turn', 'settled'].includes(state.phase) ||
       state.self?.playerId !== playerId || state._privateState?.playerId !== playerId ||
+      state._privateState.walletAvailable === false ||
       !Number.isFinite(state._privateState.walletCoins) || state._privateState.walletCoins < 0) return null;
   return state;
 }

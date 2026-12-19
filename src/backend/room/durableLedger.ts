@@ -8,6 +8,7 @@ import {
   type GameDataSchema,
   type GameDataWriteRequest,
   type GameServer,
+  type MatchConfig,
   type TickContext,
   type TickResult,
 } from "@randseed/server-sdk";
@@ -374,21 +375,43 @@ export function createHostedRoomServer(
     checkpoint(next).revision = revision + 1;
   }
 
+  function initializeRoom(config: MatchConfig) {
+    return royalBlackjackGameServer.init({
+      ...config,
+      options: { ...config.options, initialWalletCoins: undefined },
+      carryover: undefined,
+    });
+  }
+
+  // Runtime verification starts an idle room without player admission. The
+  // host denies Game Data in that scope. The resulting state cannot admit
+  // players or process any gameplay actions.
+  async function initializeUnscopedRoom(config: MatchConfig) {
+    const result = await initializeRoom(config);
+    result.state.walletLedger = { revision: 0, accounts: {}, scopeUnavailable: true };
+    result.state.totalTokensIssued = 0;
+    for (const id of config.players.filter(isPlayer)) syncPlayerRegularBalanceAcrossTables(result.state, id, 0);
+    return projectTransition({ ...result, joinable: false });
+  }
+
   return {
     ...royalBlackjackGameServer,
     durability: "strict",
 
     init: (config) => walletCallback(async () => {
-      await registerSchemas();
+      try {
+        await registerSchemas();
+      } catch (error) {
+        if (error instanceof PlatformDataError && error.status === 503 && error.code === "GAME_DATA_SCOPE_UNAVAILABLE") {
+          return initializeUnscopedRoom(config);
+        }
+        throw error;
+      }
       if (await readCommit(digest(config.matchId))) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
       const ids = config.players.filter(isPlayer);
       const accounts = await Promise.all(ids.map(async (id) => [id, await readWallet(id)] as const));
       // Initial wallets are loaded from Game Data. Room options can select the rules.
-      const result = await royalBlackjackGameServer.init({
-        ...config,
-        options: { ...config.options, initialWalletCoins: undefined },
-        carryover: undefined,
-      });
+      const result = await initializeRoom(config);
       result.state.walletLedger = { revision: 0, accounts: {} };
       for (const [id, account] of accounts) {
         if (account.standing?.reservedByMatch === config.matchId) {
@@ -401,6 +424,7 @@ export function createHostedRoomServer(
     }),
 
     onPlayerJoin: (id, previous, players) => walletCallback(async () => {
+      if (checkpoint(previous).scopeUnavailable) throw new WalletFailure("GAME_DATA_SCOPE_UNAVAILABLE");
       const result = await royalBlackjackGameServer.onPlayerJoin(id, previous, players);
       if (isPlayer(id) && !Object.hasOwn(checkpoint(previous).accounts, id)) {
         await registerSchemas();
@@ -412,7 +436,13 @@ export function createHostedRoomServer(
       return projectTransition(result, result.state.players);
     }),
 
+    onPlayerLeave: async (id, previous, players) => {
+      const result = await royalBlackjackGameServer.onPlayerLeave(id, previous, players);
+      return previous.walletLedger?.scopeUnavailable ? { ...result, joinable: false } : result;
+    },
+
     onCommand: (cmd, previous, players) => walletCallback(async () => {
+      if (checkpoint(previous).scopeUnavailable) throw new WalletFailure("GAME_DATA_SCOPE_UNAVAILABLE");
       if (cmd.type === "close_table" || cmd.data?.action === "close_table") {
         const target = resolveTableTarget(previous, cmd.data?.tableId);
         const active = target && target !== previous ? reservations(target) : roomReservations(previous);
@@ -428,6 +458,9 @@ export function createHostedRoomServer(
 
     tick: (step, previous, players) => walletCallback(async () => {
       const ledger = checkpoint(previous);
+      if (ledger.scopeUnavailable) {
+        return { ...rejectTick(previous, step, "WALLET_UNAVAILABLE", players), joinable: false };
+      }
       const commands = [...(ledger.commands ?? []), ...(step.commands ?? [])];
       const result = await royalBlackjackGameServer.tick({ ...step, commands }, previous, players);
       if (result.state.viewRev === previous.viewRev && !ledger.joinedPlayers?.length) return result;

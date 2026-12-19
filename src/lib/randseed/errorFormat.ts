@@ -87,6 +87,8 @@ export function formatActionRejectionCode(code?: string): string {
       return "Game Coins purchases are unavailable.";
     case "WALLET_IN_USE":
       return "Your Coins are reserved for play in another room.";
+    case "WALLET_UNAVAILABLE":
+      return "The room could not load your wallet.";
     case "WALLET_CHANGED":
       return "Your wallet changed while this action was pending. Check the updated balance and try again.";
     case "WALLET_LOADING":
