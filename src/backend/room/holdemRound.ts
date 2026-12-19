@@ -12,6 +12,7 @@ import {
   updateHoldemLiveEvaluations,
 } from "./holdemHelpers";
 import { runDealerAndSettle } from "./holdemSettle";
+import { walletBlockReason } from "./walletAndPrivate";
 import {
   DEFAULT_GAME_COINS,
   getTargetTableId,
@@ -139,7 +140,7 @@ export function dealInitialCards(
 
   const isPrivateSession = isPrivateBankrollRegularTable(target);
   for (const seat of target.seats) {
-    if (!seat.playerId || seat.playerId.startsWith("bot_")) continue;
+    if (!seat.playerId || seat.playerId.startsWith("bot_") || walletBlockReason(rootState, seat.playerId)) continue;
     if (target.mode === "regular" && !isPrivateSession) {
       target.balances[seat.playerId] =
         rootState.walletCoins[seat.playerId] ?? target.balances[seat.playerId] ?? DEFAULT_GAME_COINS;
@@ -148,7 +149,7 @@ export function dealInitialCards(
 
   const eligibleSeatIndices = target.seats
     .filter((s) => s.playerId !== null &&
-      !rootState.walletLedger?.joinedPlayers?.includes(s.playerId) &&
+      (s.playerId.startsWith("bot_") || !walletBlockReason(rootState, s.playerId)) &&
       (target.balances[s.playerId] || 0) > 0)
     .map((s) => s.seatIndex);
 

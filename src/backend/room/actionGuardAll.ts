@@ -2,6 +2,7 @@ export const ACTION_PRECONDITION_FAILED_CODE = "ACTION_PRECONDITION_FAILED";
 export const ACTION_GUARD_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export const ALL_GUARDED_HUMAN_ACTIONS = [
+  "load_wallet",
   "join_seat",
   "table_buy_in",
   "leave_seat",
@@ -214,6 +215,11 @@ export function computeActionGuardFromNormalizedState(
   if (!GUARDED_HUMAN_ACTION_SET.has(actionName)) return null;
 
   const matchSeq = Math.max(1, Math.trunc(Number(roomState.matchSeq) || 1));
+
+  if (actionName === "load_wallet") {
+    if (roomState.forceClose === true) return null;
+    return formatValidToken(`wallet:v1:m${matchSeq}`);
+  }
 
   if (actionName === "sync_profile") {
     if (roomState.forceClose === true) return null;

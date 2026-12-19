@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { getRandseedRoomError, getRandseedRoomStatus } from '../lib/randseedRuntime';
+import { getRandseedRoomError, getRandseedRoomStatus, isRandseedPlatformHosted } from '../lib/randseedRuntime';
 import { createEmptyPersonalArchive } from './game/archiveParser';
 import { getLastClientPersistedAccount } from './game/localAccountFallback';
 import { computeRuntimeGameStats } from './game/onlinePlayers';
@@ -79,13 +79,14 @@ export const useGameStore = create<GameStore>((set, get) => {
   activeRoomSyncController = roomSync;
   const tableActions = createTableActions(set, get);
 
-  const lastCachedAccount = getLastClientPersistedAccount();
+  const hosted = isRandseedPlatformHosted();
+  const lastCachedAccount = hosted ? null : getLastClientPersistedAccount();
 
   const initialBootstrapUser: User = {
     id: lastCachedAccount?.userId || 'connecting_player',
     name: lastCachedAccount?.name || 'Player',
     avatar: lastCachedAccount?.avatar,
-    balance:
+    balance: hosted ? 0 :
       typeof lastCachedAccount?.balance === 'number' && lastCachedAccount.balance > 0
         ? lastCachedAccount.balance
         : DEFAULT_GAME_COINS,
@@ -108,6 +109,9 @@ export const useGameStore = create<GameStore>((set, get) => {
     roomStatus: getRandseedRoomStatus(),
     roomError: getRandseedRoomError(),
     hasReceivedRoomSnapshot: false,
+    walletStatus: hosted ? 'pending' : 'ready',
+    isWalletLoading: false,
+    walletLoadError: null,
     isMatchTransitioning: false,
     isActionPending: false,
     personalArchive: createEmptyPersonalArchive(),
@@ -119,6 +123,7 @@ export const useGameStore = create<GameStore>((set, get) => {
     fetchGameOwnerStatus: roomSync.fetchGameOwnerStatus,
     login: roomSync.login,
     reconnectRoom: roomSync.reconnectRoom,
+    loadWallet: roomSync.loadWallet,
     syncStateFromServer: roomSync.syncStateFromServer,
 
     ...tableActions,

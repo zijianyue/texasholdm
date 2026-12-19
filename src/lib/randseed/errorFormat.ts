@@ -87,6 +87,17 @@ export function formatActionRejectionCode(code?: string): string {
       return "Game Coins purchases are unavailable.";
     case "WALLET_IN_USE":
       return "Your Coins are reserved for play in another room.";
+    case "GAME_DATA_DISABLED":
+      return "Wallet storage is disabled on this host.";
+    case "GAME_DATA_SCOPE_UNAVAILABLE":
+    case "GAME_DATA_UNAVAILABLE":
+    case "WALLET_DATA_UNAVAILABLE":
+      return "Wallet storage is temporarily unavailable.";
+    case "WALLET_RETIRED":
+      return "This wallet is no longer available.";
+    case "WALLET_CHECKPOINT_REQUIRED":
+    case "WALLET_CHECKPOINT_MISMATCH":
+      return "The room needs its saved state to load this wallet.";
     case "WALLET_UNAVAILABLE":
       return "The room could not load your wallet.";
     case "WALLET_CHANGED":

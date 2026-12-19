@@ -51,7 +51,7 @@ export function CoinBalanceDropdown({
   allowFreeRefill = true,
   className,
 }: CoinBalanceDropdownProps) {
-  const { currentUser, refillGameCoins, lastDailyClaimDay } = useGameStore();
+  const { currentUser, refillGameCoins, lastDailyClaimDay, walletStatus } = useGameStore();
   const [open, setOpen] = useState(false);
   const [isClaiming, setIsClaiming] = useState(false);
   const [recentNotice, setRecentNotice] = useState<string | null>(null);
@@ -122,6 +122,8 @@ export function CoinBalanceDropdown({
       setIsClaiming(false);
     }
   };
+
+  if (walletStatus !== 'ready') return null;
 
   return (
     <div ref={containerRef} id={id} className={cn('relative shrink-0', className)}>

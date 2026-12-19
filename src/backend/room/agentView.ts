@@ -13,6 +13,7 @@ import {
   buildPlayerTableActionGuards,
 } from "./actionGuard";
 import type { RoomSeatState, RoyalBlackjackRoomState } from "./types";
+import { walletBlockReason } from "./walletAndPrivate";
 
 export function buildBlackjackAgentObservation(
   state: RoyalBlackjackRoomState,
@@ -193,7 +194,7 @@ export function buildCompactServerAgentPlayerViewProjection(
   const isPlaying = target.phase === "playing";
   const isTournament = target.mode === "tournament";
 
-  if (target.status !== "closed" && target.status !== "paused") {
+  if (!walletBlockReason(rawState, playerId) && target.status !== "closed" && target.status !== "paused") {
     if (target.phase === "betting" || target.phase === "settled") {
       if (mySeatIndices.length === 0 && target.seats.some((s) => !s.playerId)) {
         legalActions.push("join_seat");

@@ -27,6 +27,10 @@ function GameLayout() {
     recentPrivateSettlements,
     roomStatus,
     hasReceivedRoomSnapshot,
+    walletStatus,
+    isWalletLoading,
+    walletLoadError,
+    loadWallet,
     isMatchTransitioning,
     verifyTableCode,
     unlockTableBalance,
@@ -119,14 +123,14 @@ function GameLayout() {
   }, [login]);
 
   const primaryTable = tables.table_1;
-  const isPlayable = roomStatus === 'connected' && hasReceivedRoomSnapshot && !isMatchTransitioning &&
+  const hasLobby = roomStatus === 'connected' && hasReceivedRoomSnapshot && !isMatchTransitioning &&
     Boolean(currentUser && currentUser.id !== 'connecting_player' && primaryTable && primaryTable.status !== 'closed');
   useEffect(() => {
-    if (!isPlayable) return;
+    if (!hasLobby) return;
     const controller = new AbortController();
     void markRandseedGameReady(controller.signal).catch(() => {});
     return () => controller.abort();
-  }, [isPlayable]);
+  }, [hasLobby]);
 
   // Reconnect room automatically if browser regains network while disconnected
   useEffect(() => {
@@ -417,6 +421,26 @@ function GameLayout() {
           )}
         </AnimatePresence>
         
+        {hasReceivedRoomSnapshot && walletStatus !== 'ready' && (
+          <div className="flex shrink-0 flex-wrap items-center justify-center gap-3 border-b border-[#d8b36a]/30 bg-[#101c34] px-4 py-2.5 text-sm text-[#f5e6c8]">
+            <span role="status">
+              {isWalletLoading ? 'Loading your wallet…' :
+                walletLoadError || (walletStatus === 'in_use'
+                  ? 'Your Coins are reserved in another room.'
+                  : 'Waiting for your wallet…')}
+            </span>
+            {!isWalletLoading && (
+              <button
+                type="button"
+                onClick={() => void loadWallet()}
+                disabled={roomStatus !== 'connected' || isMatchTransitioning}
+                className="rounded-md border border-[#d8b36a]/40 px-3 py-1 font-semibold hover:bg-white/10 disabled:opacity-50"
+              >
+                Retry wallet
+              </button>
+            )}
+          </div>
+        )}
         <Routes>
           <Route path="/" element={<HomeView onSelectTable={handleTableSelect} onNavigate={handleNavigate} />} />
           <Route path="/t/:id" element={<BlackjackTable onNavigate={handleNavigate} onToggleSidebar={() => setShowSidebar(true)} isSidebarOpen={showSidebar} />} />

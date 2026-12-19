@@ -20,12 +20,16 @@ export function readRoomPlayerState(
   matchId: string,
 ): Record<string, any> | null {
   const state = unwrapOnlineRoomState(raw);
+  const privateState = state._privateState;
   if (state.matchId !== matchId || !Array.isArray(state.seats) || state.seats.length === 0 ||
       !state.seats.every((seat: unknown) => seat && typeof seat === 'object' && 'seatIndex' in seat) ||
       !['betting', 'playing', 'dealer_turn', 'settled'].includes(state.phase) ||
-      state.self?.playerId !== playerId || state._privateState?.playerId !== playerId ||
-      state._privateState.walletAvailable === false ||
-      !Number.isFinite(state._privateState.walletCoins) || state._privateState.walletCoins < 0) return null;
+      state.self?.playerId !== playerId || privateState?.playerId !== playerId) return null;
+  if (privateState.walletStatus === 'pending' || privateState.walletStatus === 'in_use') {
+    return privateState.walletCoins === null ? state : null;
+  }
+  if ((privateState.walletStatus !== undefined && privateState.walletStatus !== 'ready') ||
+      !Number.isFinite(privateState.walletCoins) || privateState.walletCoins < 0) return null;
   return state;
 }
 

@@ -25,7 +25,8 @@ import {
 } from "./types";
 
 export async function initializeRoyalBlackjackRoom(
-  config: MatchConfig
+  config: MatchConfig,
+  { hostedWallets = false } = {},
 ): Promise<InitResult<RoyalBlackjackRoomState>> {
   if (
     config.options !== undefined &&
@@ -85,10 +86,10 @@ export async function initializeRoyalBlackjackRoom(
   const winningRule = opts.winningRule === "dealer_wins_ties" ? "dealer_wins_ties" : "standard";
   const order = opts.order === "random" ? "random" : "sequential";
 
-  const carryover = (config.carryover as unknown as BlackjackCarryover | null) || null;
+  const carryover = hostedWallets ? null : (config.carryover as unknown as BlackjackCarryover | null) || null;
   const tournamentOpts = (opts.tournament as TournamentSettings | undefined) || undefined;
   const initialWallets =
-    opts.initialWalletCoins && typeof opts.initialWalletCoins === "object"
+    !hostedWallets && opts.initialWalletCoins && typeof opts.initialWalletCoins === "object"
       ? (opts.initialWalletCoins as Record<string, number>)
       : {};
 
@@ -104,12 +105,12 @@ export async function initializeRoyalBlackjackRoom(
   let totalTokensIssued = carryover?.totalTokensIssued || 0;
 
   for (const pid of config.players) {
-    if (typeof walletCoins[pid] !== "number") {
+    if (!hostedWallets && typeof walletCoins[pid] !== "number") {
       walletCoins[pid] = DEFAULT_GAME_COINS;
       durableWalletLoadedByPlayer[pid] = false;
       totalTokensIssued += DEFAULT_GAME_COINS;
     }
-    if (mode === "regular" && typeof balances[pid] !== "number") {
+    if (!hostedWallets && mode === "regular" && typeof balances[pid] !== "number") {
       balances[pid] = walletCoins[pid];
     }
     if (!playerNames[pid] || playerNames[pid] === pid) {
@@ -166,6 +167,7 @@ export async function initializeRoyalBlackjackRoom(
     playerAvatars,
     balances,
     walletCoins,
+    ...(hostedWallets ? { walletLedger: { revision: 0, accounts: {} } } : {}),
     prizePoolCoins: carryover?.prizePoolCoins || 0,
     ...(tournamentOpts ? { tournament: tournamentOpts } : {}),
     tournamentHistory: carryover?.tournamentHistory || [],

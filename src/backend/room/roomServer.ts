@@ -54,6 +54,25 @@ import {
   type RoyalBlackjackRoomState,
 } from "./types";
 
+export function recordRoomActionOutcome(
+  state: RoyalBlackjackRoomState,
+  playerId: string,
+  actionId: string,
+  outcome: Pick<GameActionResult, "status" | "code">,
+): GameActionResult {
+  const history = state.recentClientActionOutcomes ??= {};
+  const outcomes = history[playerId] ?? [];
+  const recorded = outcomes.find((item) => item.reqId === actionId);
+  if (recorded) {
+    return { actionId, status: recorded.status, ...(recorded.code ? { code: recorded.code } : {}) };
+  }
+
+  const code = normalizeActionResultCode(outcome.code);
+  const result = { status: outcome.status, ...(code ? { code } : {}) };
+  history[playerId] = [...outcomes, { reqId: actionId, ...result }].slice(-32);
+  return { actionId, ...result };
+}
+
 function applyHostCommand(
   state: RoyalBlackjackRoomState,
   cmd: GameCommand<BlackjackHostCommand>,
@@ -204,24 +223,11 @@ export const royalBlackjackGameServer: GameServer<
             isServerAgent,
             input.timestamp
           );
-      const rawOutcomeCode = "code" in outcome && outcome.code ? outcome.code : undefined;
-      const outcomeCode = normalizeActionResultCode(rawOutcomeCode);
-
-      if (clientReqId && !duplicateOutcome) {
-        const nextHistory = [
-          ...playerHistory,
-          { reqId: clientReqId, status: outcome.status, ...(outcomeCode ? { code: outcomeCode } : {}) },
-        ];
-        state.recentClientActionOutcomes[input.playerId] =
-          nextHistory.slice(-32);
-      }
-
-      if (typeof input.actionId === "string" && input.actionId.trim().length > 0) {
-        actionResults.push(
-          outcome.status === "applied"
-            ? { actionId: input.actionId, status: "applied" }
-            : { actionId: input.actionId, status: "rejected", ...(outcomeCode ? { code: outcomeCode } : {}) }
-        );
+      if (clientReqId) {
+        const receipt = recordRoomActionOutcome(state, input.playerId, clientReqId, outcome);
+        if (typeof input.actionId === "string" && input.actionId.trim().length > 0) {
+          actionResults.push(receipt);
+        }
       }
     }
 
@@ -281,11 +287,12 @@ export const royalBlackjackGameServer: GameServer<
     await syncPlatformPlayerProfilesIntoState(state);
     if (!state.lastDailyClaimDayByPlayer) state.lastDailyClaimDayByPlayer = {};
 
-    if (typeof state.walletCoins[playerId] !== "number") {
+    if (!state.walletLedger && typeof state.walletCoins[playerId] !== "number") {
       state.durableWalletLoadedByPlayer[playerId] = false;
       state.totalTokensIssued = (state.totalTokensIssued || 0) + DEFAULT_GAME_COINS;
       syncPlayerRegularBalanceAcrossTables(state, playerId, DEFAULT_GAME_COINS);
-    } else if (state.mode === "regular" && typeof state.balances[playerId] !== "number") {
+    } else if (state.mode === "regular" && typeof state.balances[playerId] !== "number" &&
+        typeof state.walletCoins[playerId] === "number") {
       state.balances[playerId] = state.walletCoins[playerId];
     }
 

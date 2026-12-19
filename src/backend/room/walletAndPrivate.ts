@@ -11,6 +11,19 @@ import {
   type TableExecutionTarget,
 } from "./types";
 
+export function walletBlockReason(
+  state: Partial<Pick<RoyalBlackjackRoomState, "walletLedger" | "walletCoins" | "matchId">>,
+  playerId: string,
+): "WALLET_LOADING" | "WALLET_IN_USE" | undefined {
+  const ledger = state.walletLedger;
+  if (!ledger) return;
+  if (!Object.hasOwn(ledger.accounts, playerId) || !Number.isFinite(state.walletCoins?.[playerId])) {
+    return "WALLET_LOADING";
+  }
+  const match = ledger.accounts[playerId].standing?.reservedByMatch;
+  if (match && match !== state.matchId) return "WALLET_IN_USE";
+}
+
 export function syncPlayerRegularBalanceAcrossTables(
   state: RoyalBlackjackRoomState,
   playerId: string,
@@ -226,13 +239,16 @@ export function buildRoomPlayerViews(
       Array.isArray(basePriv.recentPrivateSettlements) && basePriv.recentPrivateSettlements.length > 0
         ? basePriv.recentPrivateSettlements
         : state.recentPrivateSettlements?.[pid] || [];
+    const walletBlock = walletBlockReason(state, pid);
+    const walletStatus = walletBlock === "WALLET_IN_USE" ? "in_use" : walletBlock ? "pending" : "ready";
     views[pid] = {
       ...(projection.publicState as Record<string, unknown>),
       self: {
         playerId: pid,
         privateState: {
           ...basePriv,
-          ...(state.walletLedger?.scopeUnavailable ? { walletAvailable: false } : {}),
+          ...(state.walletLedger ? { walletStatus } : {}),
+          ...(walletBlock ? { walletCoins: null, balance: null } : {}),
           recentActionOutcomes: recentOutcomes,
           recentPrivateSettlements: recentSettlements,
         },

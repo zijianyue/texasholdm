@@ -14,6 +14,7 @@ import {
   extendActiveTurnGraceForPlayer,
   settleAndCashOutPrivatePlayer,
   syncPlayerRegularBalanceAcrossTables,
+  walletBlockReason,
 } from "./walletAndPrivate";
 import {
   DEFAULT_GAME_COINS,
@@ -41,13 +42,10 @@ export function applyAuthoritativePlayerInput(
     return { status: "rejected", code: "INVALID_INPUT" };
   }
 
-  if (state.walletLedger?.joinedPlayers?.includes(playerId) && data.action !== "sync_profile") {
-    return { status: "rejected", code: "WALLET_LOADING" };
-  }
-  const reservation = state.walletLedger?.accounts[playerId]?.standing?.reservedByMatch;
-  if (reservation && reservation !== state.matchId &&
-      data.action !== "sync_profile" && data.action !== "record_visit" && data.action !== "verify_table_code") {
-    return { status: "rejected", code: "WALLET_IN_USE" };
+  const walletBlock = walletBlockReason(state, playerId);
+  if (walletBlock && data.action !== "sync_profile" &&
+      data.action !== "record_visit" && data.action !== "verify_table_code") {
+    return { status: "rejected", code: walletBlock };
   }
 
   // Validate guarded human action preconditions BEFORE any room/table state mutation.
@@ -69,13 +67,13 @@ export function applyAuthoritativePlayerInput(
   if (!state.durableWalletLoadedByPlayer) {
     state.durableWalletLoadedByPlayer = {};
   }
-  if (typeof state.walletCoins[playerId] !== "number") {
-    if (state.walletLedger) return { status: "rejected", code: "WALLET_UNAVAILABLE" };
+  if (!state.walletLedger && typeof state.walletCoins[playerId] !== "number") {
     state.walletCoins[playerId] = DEFAULT_GAME_COINS;
     state.durableWalletLoadedByPlayer[playerId] = false;
     state.totalTokensIssued = (state.totalTokensIssued || 0) + DEFAULT_GAME_COINS;
   }
-  if (state.mode === "regular" && typeof state.balances[playerId] !== "number") {
+  if (state.mode === "regular" && typeof state.balances[playerId] !== "number" &&
+      typeof state.walletCoins[playerId] === "number") {
     state.balances[playerId] = state.walletCoins[playerId];
   }
 

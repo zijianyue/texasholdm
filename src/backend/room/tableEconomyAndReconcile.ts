@@ -5,6 +5,7 @@ import { prepareNextBettingPhaseIfSettled } from "./holdemHelpers";
 import {
   settleAndClosePrivateRegularTable,
   syncPlayerRegularBalanceAcrossTables,
+  walletBlockReason,
 } from "./walletAndPrivate";
 import {
   DAILY_FREE_COINS,
@@ -219,16 +220,16 @@ export function applyEconomyTargetAction(
     }
     const toPlayerId = recipientSeat.playerId;
     if (toPlayerId === playerId) return { status: "rejected", code: "CANNOT_TIP_SELF" };
-    if (state.walletLedger?.joinedPlayers?.includes(toPlayerId)) {
-      return { status: "rejected", code: "WALLET_LOADING" };
-    }
+    const toBot = toPlayerId.startsWith("bot_");
+    const recipientWalletBlock = toBot ? undefined : walletBlockReason(state, toPlayerId);
+    if (recipientWalletBlock) return { status: "rejected", code: recipientWalletBlock };
 
     const senderWallet = Math.max(0, Math.floor(state.walletCoins[playerId] ?? state.balances[playerId] ?? 0));
     if (senderWallet < amount) return { status: "rejected", code: "INSUFFICIENT_FUNDS" };
 
     syncPlayerRegularBalanceAcrossTables(state, playerId, senderWallet - amount);
 
-    if (toPlayerId.startsWith("bot_")) {
+    if (toBot) {
       if (target.mode !== "tournament") {
         target.balances[toPlayerId] = Math.max(0, Math.floor(target.balances[toPlayerId] || 0)) + amount;
       }

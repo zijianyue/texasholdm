@@ -8,11 +8,12 @@ import {
   type GameDataSchema,
   type GameDataWriteRequest,
   type GameServer,
-  type MatchConfig,
   type TickContext,
   type TickResult,
 } from "@randseed/server-sdk";
-import { royalBlackjackGameServer } from "./roomServer";
+import { validateGuardedActionPrecondition } from "./actionGuard";
+import { initializeRoyalBlackjackRoom } from "./roomInit";
+import { recordRoomActionOutcome, royalBlackjackGameServer } from "./roomServer";
 import {
   DEFAULT_GAME_COINS,
   computeRoomJoinable,
@@ -27,7 +28,7 @@ import {
   type WalletAccount,
   type WalletStanding,
 } from "./types";
-import { buildCachedRoomPlayerViews, syncPlayerRegularBalanceAcrossTables } from "./walletAndPrivate";
+import { buildCachedRoomPlayerViews, syncPlayerRegularBalanceAcrossTables, walletBlockReason } from "./walletAndPrivate";
 
 const STANDINGS = "playerStandings";
 const COMMITS = "walletCommits";
@@ -57,6 +58,8 @@ const commitsSchema: GameDataSchema = {
 
 type Data = Pick<PlatformClient["data"], "registerSchema" | "get" | "mutate">;
 type Step = TickContext<BlackjackPlayerInput, BlackjackHostCommand>;
+type PlayerInput = Step["inputs"][number];
+type WalletLoadInput = PlayerInput & { actionId: string };
 type State = RoyalBlackjackRoomState;
 type Transition = { state: State; playerViews?: Record<string, unknown> };
 type WalletMutation = GameDataPutMutation<WalletStanding>;
@@ -151,7 +154,11 @@ function freshHandStats(previous: State, next: State) {
 }
 
 function applyAccount(state: State, id: string, account: WalletAccount) {
-  checkpoint(state).accounts[id] = account;
+  const accounts = checkpoint(state).accounts;
+  if (account.standing === null && !Object.hasOwn(accounts, id)) {
+    state.totalTokensIssued = (state.totalTokensIssued ?? 0) + DEFAULT_GAME_COINS;
+  }
+  accounts[id] = account;
   const foreignReservation = account.standing?.reservedByMatch && account.standing.reservedByMatch !== state.matchId;
   syncPlayerRegularBalanceAcrossTables(state, id, foreignReservation ? 0 : account.standing?.walletCoins ?? DEFAULT_GAME_COINS);
   (state.durableWalletLoadedByPlayer ??= {})[id] = account.standing !== null;
@@ -212,24 +219,11 @@ function planMutations(previous: State, next: State): WalletMutation[] {
 
 function rejectTick(previous: State, step: Step, code: string, players?: readonly string[]): TickResult<State> {
   const state = structuredClone(previous);
-  delete checkpoint(state).joinedPlayers;
   state.elapsedSeconds = step.elapsedSeconds;
   state.viewRev = (state.viewRev ?? 0) + 1;
   if (players) state.players = [...players];
-  const history = state.recentClientActionOutcomes ??= {};
-  const actionResults: NonNullable<TickResult<State>["actionResults"]> = [];
-  for (const input of step.inputs) {
-    if (!input.actionId) continue;
-    const outcomes = history[input.playerId] ?? [];
-    const existing = outcomes.find((item) => item.reqId === input.actionId);
-    const outcome = existing ?? { reqId: input.actionId, status: "rejected" as const, code };
-    if (!existing) history[input.playerId] = [...outcomes, outcome].slice(-32);
-    actionResults.push({
-      actionId: input.actionId,
-      status: outcome.status,
-      ...(outcome.code ? { code: outcome.code } : {}),
-    });
-  }
+  const actionResults = step.inputs.flatMap(({ playerId, actionId }) =>
+    actionId ? [recordRoomActionOutcome(state, playerId, actionId, { status: "rejected", code })] : []);
   return {
     state,
     actionResults,
@@ -289,19 +283,24 @@ export function createHostedRoomServer(
     });
   }
 
-  async function readWallet(id: string): Promise<WalletAccount> {
+  async function readWallet(id: string, minimumRevision = 0): Promise<WalletAccount> {
     const record = await data.get<WalletStanding>(STANDINGS, id);
-    if (record === null) return { revision: 0, standing: null };
+    if (record === null) {
+      if (minimumRevision > 0) throw new WalletFailure("WALLET_CHECKPOINT_MISMATCH");
+      return { revision: 0, standing: null };
+    }
     if (record?.deleted === true) throw new WalletFailure("WALLET_RETIRED");
     const standing = record?.value;
     if (!standing || record.id !== id || record.deleted !== false ||
         !Number.isSafeInteger(record.revision) || record.revision < 1 ||
         !Number.isFinite(standing.walletCoins) || standing.walletCoins < 0 ||
+        standing.walletCoins > Number.MAX_SAFE_INTEGER ||
         !Number.isFinite(standing.updatedAtMs) || !Number.isFinite(standing.season) ||
         ![standing.netProfit, standing.handsPlayed, standing.handsWon, standing.blackjacks].every(Number.isSafeInteger) ||
         (standing.reservedByMatch !== undefined && typeof standing.reservedByMatch !== "string")) {
       throw new WalletFailure("WALLET_INVALID_RECORD");
     }
+    if (record.revision < minimumRevision) throw new WalletFailure("WALLET_CHECKPOINT_MISMATCH");
     return { revision: record.revision, standing };
   }
 
@@ -375,74 +374,75 @@ export function createHostedRoomServer(
     checkpoint(next).revision = revision + 1;
   }
 
-  function initializeRoom(config: MatchConfig) {
-    return royalBlackjackGameServer.init({
-      ...config,
-      options: { ...config.options, initialWalletCoins: undefined },
-      carryover: undefined,
-    });
-  }
+  async function completeWalletLoads(
+    result: TickResult<State>,
+    previous: State,
+    requests: readonly WalletLoadInput[],
+    players?: readonly string[],
+  ): Promise<TickResult<State>> {
+    if (!requests.length) return result;
+    const idle = result.state.viewRev === previous.viewRev;
+    const state = idle ? structuredClone(result.state) : result.state;
+    if (idle) state.viewRev = (state.viewRev ?? 0) + 1;
+    const ledger = checkpoint(state);
+    const roster = players ?? previous.players;
+    type Load = { account?: WalletAccount; code?: string };
+    const reads = new Map<string, Promise<Load>>();
+    let readyToRead: Promise<void> | undefined;
 
-  // Runtime verification starts an idle room without player admission. The
-  // host denies Game Data in that scope. The resulting state cannot admit
-  // players or process any gameplay actions.
-  async function initializeUnscopedRoom(config: MatchConfig) {
-    const result = await initializeRoom(config);
-    result.state.walletLedger = { revision: 0, accounts: {}, scopeUnavailable: true };
-    result.state.totalTokensIssued = 0;
-    for (const id of config.players.filter(isPlayer)) syncPlayerRegularBalanceAcrossTables(result.state, id, 0);
-    return projectTransition({ ...result, joinable: false });
+    async function load(id: string): Promise<Load> {
+      try {
+        await (readyToRead ??= (async () => {
+          await registerSchemas();
+          if (ledger.revision === 0 && await readCommit(digest(state.matchId))) {
+            throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+          }
+        })());
+        const account = await readWallet(id, ledger.accounts[id]?.revision);
+        if (account.standing?.reservedByMatch === state.matchId) {
+          throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
+        }
+        return { account };
+      } catch (error) {
+        const code = walletCode(error);
+        console.warn("[Royal Hold'em wallet load]", code);
+        return { code };
+      }
+    }
+
+    async function resolve(input: WalletLoadInput): Promise<Load> {
+      const { playerId, actionId, data } = input;
+      if (state.recentClientActionOutcomes?.[playerId]?.some((item) => item.reqId === actionId)) return {};
+      if (!isPlayer(playerId) || !roster.includes(playerId)) return { code: "PLAYER_NOT_IN_ROOM" };
+      const guard = validateGuardedActionPrecondition(previous, playerId, data);
+      if (guard.ok === false) return { code: guard.code };
+      if (!walletBlockReason(state, playerId)) return {};
+      let read = reads.get(playerId);
+      if (!read) {
+        read = load(playerId);
+        reads.set(playerId, read);
+      }
+      return read;
+    }
+
+    const loads = await Promise.all(requests.map(resolve));
+    const actionResults = [...(result.actionResults ?? [])];
+    for (const [index, { playerId, actionId }] of requests.entries()) {
+      const { account, code } = loads[index];
+      if (account) applyAccount(state, playerId, account);
+      actionResults.push(recordRoomActionOutcome(state, playerId, actionId,
+        code ? { status: "rejected", code } : { status: "applied" }));
+    }
+    return projectTransition({ ...result, state, actionResults }, players);
   }
 
   return {
     ...royalBlackjackGameServer,
     durability: "strict",
 
-    init: (config) => walletCallback(async () => {
-      try {
-        await registerSchemas();
-      } catch (error) {
-        if (error instanceof PlatformDataError && error.status === 503 && error.code === "GAME_DATA_SCOPE_UNAVAILABLE") {
-          return initializeUnscopedRoom(config);
-        }
-        throw error;
-      }
-      if (await readCommit(digest(config.matchId))) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
-      const ids = config.players.filter(isPlayer);
-      const accounts = await Promise.all(ids.map(async (id) => [id, await readWallet(id)] as const));
-      // Initial wallets are loaded from Game Data. Room options can select the rules.
-      const result = await initializeRoom(config);
-      result.state.walletLedger = { revision: 0, accounts: {} };
-      for (const [id, account] of accounts) {
-        if (account.standing?.reservedByMatch === config.matchId) {
-          throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
-        }
-        applyAccount(result.state, id, account);
-      }
-      result.state.totalTokensIssued = accounts.filter(([, account]) => account.standing === null).length * DEFAULT_GAME_COINS;
-      return projectTransition(result);
-    }),
-
-    onPlayerJoin: (id, previous, players) => walletCallback(async () => {
-      if (checkpoint(previous).scopeUnavailable) throw new WalletFailure("GAME_DATA_SCOPE_UNAVAILABLE");
-      const result = await royalBlackjackGameServer.onPlayerJoin(id, previous, players);
-      if (isPlayer(id) && !Object.hasOwn(checkpoint(previous).accounts, id)) {
-        await registerSchemas();
-        const account = await readWallet(id);
-        if (account.standing?.reservedByMatch === previous.matchId) throw new WalletFailure("WALLET_CHECKPOINT_REQUIRED");
-        applyAccount(result.state, id, account);
-        (checkpoint(result.state).joinedPlayers ??= []).push(id);
-      }
-      return projectTransition(result, result.state.players);
-    }),
-
-    onPlayerLeave: async (id, previous, players) => {
-      const result = await royalBlackjackGameServer.onPlayerLeave(id, previous, players);
-      return previous.walletLedger?.scopeUnavailable ? { ...result, joinable: false } : result;
-    },
+    init: (config) => initializeRoyalBlackjackRoom(config, { hostedWallets: true }),
 
     onCommand: (cmd, previous, players) => walletCallback(async () => {
-      if (checkpoint(previous).scopeUnavailable) throw new WalletFailure("GAME_DATA_SCOPE_UNAVAILABLE");
       if (cmd.type === "close_table" || cmd.data?.action === "close_table") {
         const target = resolveTableTarget(previous, cmd.data?.tableId);
         const active = target && target !== previous ? reservations(target) : roomReservations(previous);
@@ -458,13 +458,17 @@ export function createHostedRoomServer(
 
     tick: (step, previous, players) => walletCallback(async () => {
       const ledger = checkpoint(previous);
-      if (ledger.scopeUnavailable) {
-        return { ...rejectTick(previous, step, "WALLET_UNAVAILABLE", players), joinable: false };
+      const inputs: PlayerInput[] = [];
+      const walletLoads: WalletLoadInput[] = [];
+      for (const input of step.inputs) {
+        if (input.data?.action !== "load_wallet") inputs.push(input);
+        else if (input.actionId) walletLoads.push({ ...input, actionId: input.actionId });
       }
       const commands = [...(ledger.commands ?? []), ...(step.commands ?? [])];
-      const result = await royalBlackjackGameServer.tick({ ...step, commands }, previous, players);
-      if (result.state.viewRev === previous.viewRev && !ledger.joinedPlayers?.length) return result;
-      // Even the idle tick can share its input state's checkpoint object.
+      const result = await royalBlackjackGameServer.tick({ ...step, inputs, commands }, previous, players);
+      if (result.state.viewRev === previous.viewRev) {
+        return completeWalletLoads(result, previous, walletLoads, players);
+      }
       result.state.walletLedger = { revision: ledger.revision, accounts: { ...ledger.accounts } };
       verifyClosure(result.state);
       let mutations: WalletMutation[];
@@ -486,7 +490,7 @@ export function createHostedRoomServer(
         let refreshedWallets = 0;
         for (const mutation of mutations) {
           const { id, expectedRevision } = mutation;
-          const account = await readWallet(id);
+          const account = await readWallet(id, expectedRevision);
           if (account.revision === expectedRevision) continue;
           if (checkpoint(previous).accounts[id]?.standing?.reservedByMatch === previous.matchId ||
               account.standing?.reservedByMatch === previous.matchId) {
@@ -499,26 +503,10 @@ export function createHostedRoomServer(
         return rejectTick(refreshed, step, "WALLET_CHANGED", players);
       }
 
-      // A watcher in another room can refresh its balance once the reservation
-      // has cleared. Its current input has already been refused for spending.
-      const foreignPlayers = new Set(step.inputs.map((input) => input.playerId).filter((id) => {
-        const reservation = ledger.accounts[id]?.standing?.reservedByMatch;
-        return reservation && reservation !== previous.matchId;
-      }));
-      let refreshedWallet = false;
-      for (const id of foreignPlayers) {
-        try {
-          const account = await readWallet(id);
-          if (account.standing?.reservedByMatch !== previous.matchId &&
-              account.revision !== ledger.accounts[id].revision) {
-            applyAccount(result.state, id, account);
-            refreshedWallet = true;
-          }
-        } catch (error) {
-          console.warn("[Royal Hold'em wallet refresh]", walletCode(error));
-        }
-      }
-      return mutations.length || refreshedWallet ? projectTransition(result, players) : result;
+      // Reads affect the next checkpoint, so replay always plans this tick's
+      // financial mutations from the same starting accounts.
+      if (walletLoads.length) return completeWalletLoads(result, previous, walletLoads, players);
+      return mutations.length ? projectTransition(result, players) : result;
     }),
   };
 }
