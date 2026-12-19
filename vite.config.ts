@@ -92,7 +92,8 @@ export default defineConfig(({ command, mode }) => {
       },
     },
     build: {
-      modulePreload: false,
+      // Creator checks the entry and its preloaded chunks for Room membership support.
+      modulePreload: { polyfill: false },
       rollupOptions: {
         output: {
           manualChunks(id) {
